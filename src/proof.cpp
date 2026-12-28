@@ -4,6 +4,10 @@
 namespace tsume {
 using namespace search;
 
+Value Solver::Checks::hint(const Board& b, Side turn, int left) const {
+    return find(position_key(b.key,turn),b.hand[Attack],left,false);
+}
+
 // Rebuild a finite winning strategy from DFPN. The attacker's choice is
 // fixed at each vertex, but *every* legal evasion is checked. Timestamps
 // and estimates from unfinished searches are never used as proof edges.
@@ -42,6 +46,7 @@ struct Solver::Impl::Proof {
         if (hash_bytes>(512u<<20)) return {1u<<20,1u<<22,1u<<21};
         return {1u<<22,1u<<23,1u<<23};
     }
+    static bool rate_length(int plies) { return plies>=24 && plies<192; }
     bool rate_paths = false;
     bool sparse = false;
     Impl* compare = nullptr;
@@ -53,7 +58,7 @@ struct Solver::Impl::Proof {
     std::vector<Edge> edges;
     Archive* keep_checks = nullptr;
     const History* prefix = nullptr;
-    bool mirrored = false;
+    const Checks* replay = nullptr;
     explicit Proof(Impl& e) : engine(e), limit(capacity(e.table.maximum*sizeof(Bucket))) {}
 
     // Prefer a route which can use up the entire attacking hand.
@@ -84,13 +89,23 @@ struct Solver::Impl::Proof {
         engine.budget.visit(ply,&b);
         Key key = position_key(b.key,turn);
         Hand h = b.hand[Attack];
-        if (engine.history.banned(key,h)) throw Stop{"inconsistent proof"};
-        const bool exact = engine.history.restricted();
-        int& slot = top[key & 65535];
+        if (!replay && engine.history.banned(key,h)) throw Stop{"inconsistent proof"};
+        // With a separate prefix check, equivalent continuations can
+        // share a node. Otherwise distinguish hands in the hash as well
+        // as in the comparison to avoid long chains on a single board.
+        const bool exact = !prefix && !replay && engine.history.restricted();
+        int& slot = top[(exact ? Bounds::index(key,h)>>48 : key) & 65535];
         for (int i=slot; i; i=nodes[i-1].prev) {
             const auto& n = nodes[i-1];
             if (n.key==key && n.height<=left && (n.hand==h || (!exact && covers(h,n.hand))))
                 return i;
+        }
+        // A previous search only suggests a check and a decreasing
+        // height. Regenerate all replies on today's board. A missing
+        // or illegal edge rejects the suggestion without touching the TT.
+        if (replay) {
+            v = replay->hint(b,turn,left);
+            if (!v.mate()) throw Stop{"inconsistent proof"};
         }
         if (!v.mate()) v = engine.raw_value(b,turn);
         if (!v.mate() || v.len>left)
@@ -114,7 +129,8 @@ struct Solver::Impl::Proof {
 
         // Work with the minimum attacking hand for which a proof was
         // found. The remaining pieces go to the defender, who can only
-        // have more replies. Never generalise across a prohibited prefix.
+        // have more replies. For a restricted search this requires a
+        // second pass over every possible return with the actual hands.
         Hand extra = v.mate() && !exact ? h-v.hand : 0;
         b.hand[Attack] -= extra;
         b.hand[Defend] += extra;
@@ -155,14 +171,8 @@ struct Solver::Impl::Proof {
         }
         if (height>left) throw Stop{"inconsistent proof"};
         if (keep_checks && turn==Attack) {
-            auto publish = [&](const Board& pos, Move check) {
-                // Minimisation uses the input coordinates even if the
-                // original strategy was found on the reflected board.
-                keep_checks->store(position_key(pos.key,turn),Value::win(pos.hand[Attack],height,check.code));
-            };
-            Move check = edges[start].move;
-            if (mirrored) publish(b.mirrored(),check.mirrored());
-            else publish(b,check);
+            keep_checks->store(position_key(b.key,turn),
+                               Value::win(b.hand[Attack],height,edges[start].move.code));
         }
         nodes.push_back({key,b.hand[Attack],{slot},start,std::uint16_t(count),std::uint16_t(height),{0}});
         if (prefix) {
@@ -176,6 +186,24 @@ struct Solver::Impl::Proof {
         b.hand[Attack] += extra;
         b.hand[Defend] -= extra;
         return slot;
+    }
+
+    void remember(Previous& previous) const try {
+        // At most one eighth of the requested hash, capped at 16 MiB,
+        // plus the bucket heads. Release the previous set before copying.
+        previous.reset();
+        auto bytes = std::min<std::size_t>(16u<<20,engine.table.maximum*sizeof(Bucket)/8);
+        if (nodes.size()>bytes/sizeof(Archive::Record)) return;
+        auto hints = std::make_shared<Checks>();
+        hints->records.reserve(nodes.size());
+        if (nodes.size()>Archive::capacity) hints->top.resize(Archive::large);
+        for (auto& n : nodes) {
+            auto move = n.height&1 ? edges[n.offset].move.code : 0;
+            hints->append(n.key,Value::win(n.hand,n.height,move));
+        }
+        previous = std::move(hints);
+    } catch (const std::bad_alloc&) {
+        // The current proof is complete even if it cannot be retained.
     }
 
     // A captured slider may allow a shorter exchange. Instead of
@@ -261,7 +289,7 @@ struct Solver::Impl::Proof {
         // before descending into the rest of the old proof.
         if (compare && (high&1) && ply<38 && high>=score(60) &&
             check.before==Bishop && !check.is_drop() && distance(b.king[Defend],check.from())<=2) {
-            auto quick = engine.scout(b,Attack,0,Strategy::Solve,145'000,Inf);
+            auto quick = engine.scout(b,Attack,0,145'000,Inf);
             if (quick.mate() && score(quick.len,h!=quick.hand)<=high)
                 return save(score(quick.len,h!=quick.hand),quick.best);
         }
@@ -273,8 +301,8 @@ struct Solver::Impl::Proof {
         if (sparse || ply%6==0) {
             auto v = engine.raw_value(b,Attack);
             if (!v.solved())
-                v = sparse ? engine.scout(b,Attack,0,Strategy::Tactical,45'000,Inf,0,1,512)
-                           : engine.scout(b,Attack,0,Strategy::Solve,500,Inf);
+                v = sparse ? engine.scout(b,Attack,0,45'000,Inf)
+                           : engine.scout(b,Attack,0,500,Inf);
             if (v.mate() && score(v.len,h!=v.hand)<=high)
                 return save(score(v.len,h!=v.hand),v.best);
         }
@@ -415,12 +443,6 @@ struct Solver::Impl::Proof {
         }
         Move take = edges[nodes[way.child-1].offset].move;
         if (take.to()!=to) return;
-        // In a stalled series of major-piece exchanges the longest
-        // defence often gives up a rook only to win it back. A flight
-        // instead can omit entire circuits. Keep the exchange as a
-        // suggestion for minimisation, without changing the example.
-        if (minimising && engine.budget.stats.early_retry &&
-            (take.capture==Rook || take.capture==Bishop)) return;
         const Node& n = nodes[id-1];
         // A proof can give the attacker a whole extra circuit after
         // taking a drop, even when a much faster mate is available.
@@ -495,7 +517,6 @@ struct Solver::Impl::Refutation {
     Ancestor active[MaxPly+1]{};
     std::span<const EscapePoint> assumed;
     const EscapePlan* plan = nullptr;
-    bool mirrored = false;
     explicit Refutation(Impl& e) : engine(e) {}
 
     bool visited(const Board& b, Side turn, int ply) {
@@ -582,7 +603,7 @@ struct Solver::Impl::Refutation {
         }
         engine.path.push(ply,position_key(b.key,turn),b.hand[Attack],engine.table);
         for (Move m : moves) {
-            engine.patterns.path[ply] = m;
+            engine.search_path[ply] = m;
             b.play(turn,m);
             expand(b,other(turn),ply+1);
             b.undo(turn,m);
@@ -601,8 +622,6 @@ void Solver::Impl::replay_escape(Board b, Side turn, Value loss, const EscapePla
         // selects the replies to the first set of checks. Reconstruct
         // their continuations under the same unrestricted ordering.
         assert(turn==Defend && !history.restricted());
-        set_strategy(plan.pawn_chase ? Strategy::Escape : Strategy::Tactical);
-        weigh_flights = !plan.pawn_chase;
         refute(b,turn,loss,&plan);
         return;
     }
@@ -612,9 +631,6 @@ void Solver::Impl::replay_escape(Board b, Side turn, Value loss, const EscapePla
         Impl& e;
         ~Clear() { e.joint = nullptr; }
     } clear{*this};
-    set_strategy(Strategy::Escape);
-    escape_cap = 512;
-    reply_width = 3;
     b.key ^= history.salt;
     refute(b,turn,loss,&plan);
 }
@@ -632,17 +648,11 @@ void Solver::Impl::audit_escape(Board& b, std::span<const EscapePoint> points) {
 void Solver::Impl::refute(Board& b, Side turn, Value root, const EscapePlan* plan) try {
     // The root is lost. No winning check can be recovered from here.
     // Release the larger archive before building the closed escape set.
-    bool mirrored = archive.mirrored;
     if (archive.records.capacity()>=Archive::capacity) archive = {};
     else archive.reset();
     auto proof = std::make_unique<Refutation>(*this);
     proof->plan = plan;
-    proof->mirrored = mirrored;
-    if (proof->mirrored) {
-        assert(turn==Attack && !history.restricted());
-        Board other = b.mirrored();
-        proof->expand(other,turn,0,root.best);
-    } else proof->expand(b,turn,0,root.best);
+    proof->expand(b,turn,0,root.best);
 } catch (const std::bad_alloc&) {
     throw Stop{"proof memory"};
 }
@@ -654,6 +664,7 @@ void Solver::Impl::refute(Board& b, Side turn, Value root, const EscapePlan* pla
 // Every new defensive node needs an upper bound on all its replies.
 void Solver::Impl::shorten_guide(Board b, Side first, Result& guide, std::vector<int>& upper) {
     auto& moves = guide.pv;
+    const bool root = budget.observer && !b.search_ply && !replaying;
     int size = int(moves.size());
     assert(size==int(upper.size()));
     auto side = [first](int i) { return i&1 ? other(first) : first; };
@@ -681,7 +692,7 @@ void Solver::Impl::shorten_guide(Board b, Side first, Result& guide, std::vector
             auto win = raw_value(pos,Attack);
             if (!win.solved() && budget.stats.nodes<cap) {
                 int effort = int(std::min<std::uint64_t>(cap-budget.stats.nodes,1'048'576));
-                win = scout(pos,Attack,0,Strategy::Solve,effort,Inf);
+                win = scout(pos,Attack,0,effort,Inf);
             }
             pos.undo(Defend,x);
             if (!win.mate()) return Infinity;
@@ -739,6 +750,7 @@ void Solver::Impl::shorten_guide(Board b, Side first, Result& guide, std::vector
         return 0;
     };
     for (int i=0; i<size;) {
+        if (root) budget.mark("guide",i+1,moves[i]);
         int next = side(i)==Attack && i+6<size ? skip(i) : 0;
         if (next) i = next;
         else {
@@ -802,9 +814,11 @@ void Solver::Impl::shorten_guide(Board b, Side first, Result& guide, std::vector
         int king = positions[i].king[Defend];
         int span = distance(m.to(),king);
         if (span<2) continue;
+        if (root) budget.mark("guide",i+1,m);
         generate(positions[i],Defend,replies);
         for (Move x : replies) {
             if (!x.is_drop() || x.before!=m.before || distance(x.to(),king)>=span) continue;
+            auto active = budget.trial(positions[i],x);
             int next = replace(i,x);
             if (next>i) { i = next; break; }
         }
@@ -828,7 +842,7 @@ bool Solver::Impl::repair_strategy(Board b, std::span<const Move> hint, int targ
     TrialBudget charge(budget,trial->budget);
     trial->archive.enabled = true;
     if (turn==Attack) {
-        if (!hint.empty() && !trial->seed_line(b,Attack,hint,Hint::Supplied)) return false;
+        if (!hint.empty() && !trial->seed_line(b,Attack,hint)) return false;
     } else {
         // A reordered guide may diverge from the recorded positions.
         // Reconstruct its own board keys and reserves at each move.
@@ -844,14 +858,12 @@ bool Solver::Impl::repair_strategy(Board b, std::span<const Move> hint, int targ
         trial->seed_diagonal_pair(b,line,block);
     }
     assert(!sibling_cap || (turn==Attack && hint.empty() && !history.restricted()));
-    if (sibling_cap) trial->weigh_flights = bool(b.side[Attack]);
-    auto win = sibling_cap ? trial->scout(b,Attack,0,Strategy::Tactical,98'000'000,Inf,0,1,sibling_cap) :
+    auto win = sibling_cap ? trial->scout(b,Attack,0,98'000'000,Inf) :
                turn==Defend ? trial->raw_value(b,Defend) :
                hint.empty() ? trial->initial_proof(b,Attack) : trial->search_root(b,Attack);
     if (!win.mate()) return false;
     bool within = !history.prior && score(win.len,b.hand[Attack]!=win.hand)<=target;
     if (within && !compare_replies) return true;
-    if (trial->archive.mirrored) return within;
     trial->archive.enabled = false;
     auto proof = std::make_unique<Proof>(*trial);
     proof->prefix = history.prior.get();
@@ -888,9 +900,9 @@ bool Solver::Impl::repair_strategy(Board b, std::span<const Move> hint, int targ
             if (!m) continue;
             Board after = pos;
             after.play(Attack,m);
-            auto v = trial->scout(after,Defend,0,Strategy::Retry,60'000,Inf,0,1);
+            auto v = trial->scout(after,Defend,0,60'000,Inf);
             if (!v.mate() && !trial->raw_value(pos,Attack).mate()) continue;
-            auto attack = trial->scout(pos,Attack,0,Strategy::Retry,20'000,Inf,0,1);
+            auto attack = trial->scout(pos,Attack,0,20'000,Inf);
             if (!attack.mate()) continue;
             Board copy = pos;
             try {
@@ -916,7 +928,6 @@ bool Solver::Impl::repair_strategy(Board b, std::span<const Move> hint, int targ
     auto lists = std::make_unique_for_overwrite<MoveList[]>(length(target)/2+2);
     if (sibling_cap) {
         proof->sparse = true;
-        trial->weigh_flights = true;
         trial->direct_window = true;
     }
     if (compare_replies) proof->compare = this;
@@ -957,115 +968,100 @@ void Solver::Impl::retain_strategy(Board b, Value v, Archive& retained) {
     proof->expand(b,Attack,0,v.len,v);
 }
 
-int Solver::Impl::Cursor::child(int parent, Move move) const {
-    const auto& node = proof->nodes[parent-1];
-    auto code = proof->mirrored ? move.mirrored().code : move.code;
-    for (int i=node.offset; i<node.offset+node.width; ++i)
-        if (proof->edges[i].move.code==code) return proof->edges[i].child;
-    return 0;
-}
-
-// The current defence is known to have the lowest score possible
-// outside the window. Prefer another survivor. A flight or capture
-// cannot be a futile block. Drops on one square share the virtual
-// capture. Keep the original if a king recapture could grant an
-// exemption specific to one of those pieces.
-Move Solver::Impl::Cursor::alternative(Board before, int parent, Move selected, int cap) {
-    auto& engine = proof->engine;
-    MoveList replies;
-    engine.window_moves(before,Defend,replies);
-    const int king = before.king[Defend];
-    const bool same_block = selected.is_drop() &&
-        (distance(king,selected.to())>1 ||
-         (before.attackers(selected.to(),Attack,before.occupied ^ bit(king)) & ~before.checkers(Defend)));
-    for (Move m : replies) {
-        if (m==selected || m.interposes()) continue;
-        if (m.is_drop() && (!same_block || m.to()!=selected.to())) continue;
-        int next = child(parent,m);
-        if (!next) continue;
-        Board after = before;
-        after.play(Defend,m);
-        if (engine.can(after,Attack,cap-2,0) || engine.futile(before,m,cap)) continue;
-        id = next;
-        return m;
-    }
-    return {};
-}
-
-Move Solver::Impl::Cursor::advance(const Board& pos, Side turn, std::span<const Move> prefix,
-                                   const MoveList& legal, int cap) {
-    auto& tree = *proof;
-    auto& engine = tree.engine;
-    const int ply = int(prefix.size());
-    Board b = tree.mirrored ? pos.mirrored() : pos;
-    auto way = tree.longest(id,turn,b.hand[Defend],ply);
-    if (!way.child) throw Stop{"missing proof edge"};
-    if (turn==Defend) tree.guide(b,id,ply,way,Proof::Guide::Limited);
-    const auto& n = tree.nodes[id-1];
-    auto orient = [&](Move m) { return tree.mirrored ? m.mirrored() : m; };
-    Move chosen{};
-    for (int i=n.offset; i<n.offset+n.width; ++i)
-        if (tree.edges[i].move.code==way.move) chosen = orient(tree.edges[i].move);
-    if (turn==Defend && legal.size>1) {
-        Board current = pos;
-        auto resists = [&](Move m) {
-            if (!legal.find(m.code)) return false;
-            Board child = pos;
-            child.play(Defend,m);
-            return !engine.can(child,Attack,cap-2,0) && !engine.futile(current,m,cap);
-        };
-        // On a repeated circuit a block, capture and king recapture can
-        // be stronger than a flight whose proof is a few plies longer.
-        // Require the same exchange in the current proof and test the
-        // block afresh. No score is transferred from the earlier visit.
-        for (int i=ply-2; i>=2; i-=2) {
-            Move king = prefix[i], take = prefix[i-1], drop = prefix[i-2];
-            if (king.before!=King || king.from()!=pos.king[Defend] || !king.capture ||
-                !drop.is_drop() || take.is_drop() || drop.to()!=king.to() || take.to()!=drop.to()) continue;
-            if (drop==chosen || !legal.find(drop.code)) break;
-            int c = child(id,drop);
-            if (!c || tree.nodes[c-1].height+1<way.len-4) break;
-            Hand h = pos.hand_after(Defend,drop);
-            auto next = tree.longest(c,Attack,h,ply+1);
-            if (next.len+1>=way.len-4 && next.move==orient(take).code &&
-                pos.at(take.from())==take.before &&
-                tree.longest(next.child,Defend,h,ply+2).move==orient(king).code && resists(drop)) {
-                id = c;
-                return drop;
-            }
-            break;
+// A strategy built with or without a prefix can represent many allocations
+// of captured pieces at once. Expand every defence with the weakest
+// attacking hand first. Only subtrees containing a board from the
+// prefix need a second pass with the actual hands.
+void Solver::Impl::confirm_prefix(Board b, Side first, Value v, const History* prior, CheckedProof& out,
+                                  const Checks* replay) try {
+    assert(history.end<0 && v.mate());
+    auto graph = std::make_shared<Proof>(*this);
+    graph->prefix = prior;
+    graph->replay = replay;
+    // A previous USI search can supply the checks even when the user
+    // changes OPTIMAL_LIMIT. Rate the replies while expanding them,
+    // since recover() will reuse this graph without a second traversal.
+    graph->rate_paths = replay && !prior && Proof::rate_length(v.len);
+    int root = graph->expand(b,first,0,v.len,v);
+    graph->replay = nullptr;
+    auto returns = [&](auto&& self, int id, Side turn, int ply) -> bool {
+        const auto& n = graph->nodes[id-1];
+        if (!n.touches_prefix) return false;
+        budget.visit(ply,&b);
+        assert(n.key==position_key(b.key,turn) && covers(b.hand[Attack],n.hand));
+        if (prior->find(n.key,b.hand[Attack],prior->end)>=0) return true;
+        for (int i=n.offset; i<n.offset+n.width; ++i) {
+            auto [m,child] = graph->edges[i];
+            // Extra attacking material can remove a defensive drop.
+            if (turn==Defend && m.is_drop() && !number(b.hand[Defend],m.before)) continue;
+            b.play(turn,m);
+            bool hit = self(self,child,other(turn),ply+1);
+            b.undo(turn,m);
+            if (hit) return true;
         }
-        if (!resists(chosen)) chosen = engine.principal(current,Defend,cap+1,0,chosen.code);
-    } else if (turn==Defend && legal.size==1) chosen = legal.moves[0];
-    if (chosen && legal.find(chosen.code)) {
-        id = child(id,chosen);
-        if (id) return chosen;
+        return false;
+    };
+    if (prior && returns(returns,root,first,0)) return;
+    graph->prefix = nullptr;
+    if (prior) for (auto& n : graph->nodes) n.seen = 0; // replaces touches_prefix for longest()
+    out = {std::move(graph),root};
+} catch (Stop stop) {
+    // If a trial strategy cannot be recovered, retry under the real
+    // restrictions. A stop request or the caller's limit must propagate.
+    if (std::string_view(stop.reason)=="proof size" ||
+        std::string_view(stop.reason)=="inconsistent proof") return;
+    throw;
+}
+
+// The graph is a winning strategy, possibly shared by positions
+// with different hands. Use the real reserves at each edge. The
+// longest physical line bounds every continuation through this node.
+int Solver::Impl::Cursor::upper_bound(int node, Side turn, Hand attack, Hand defence, int ply) const {
+    auto way = proof->longest(node,turn,defence,ply);
+    return score(way.len,attack!=proof->nodes[node-1].hand);
+}
+
+std::vector<Solver::Impl::Cursor::Branch>
+Solver::Impl::Cursor::branches(const Board& b, Side turn, int node, int ply) const {
+    const auto& n = proof->nodes[node-1];
+    std::vector<Branch> moves;
+    moves.reserve(n.width);
+    for (int i=n.offset; i<n.offset+n.width; ++i) {
+        auto [m,child] = proof->edges[i];
+        if (m.is_drop() && !number(b.hand[turn],m.before)) continue;
+        Hand attack = turn==Attack ? b.hand_after(turn,m) : b.hand[Attack];
+        Hand defence = turn==Defend ? b.hand_after(turn,m) : b.hand[Defend];
+        moves.push_back({m,child,upper_bound(child,other(turn),attack,defence,ply+1)});
     }
-    throw Stop{"missing proof reply"};
+    return moves;
 }
 
 void Solver::Impl::recover(Board b, Side turn, Value v, Result& result, ProofLine line,
-                           std::vector<int>* upper_bounds, Cursor* cursor) try {
+                           std::vector<int>* upper_bounds, Cursor* cursor, CheckedProof* checked,
+                           Previous* previous) try {
     archive.enabled = false;
-    auto proof = std::make_shared<Proof>(*this);
-    proof->mirrored = std::exchange(archive.mirrored,false);
-    if (proof->mirrored) {
-        assert(turn==Attack && !history.restricted());
-        b = b.mirrored();
-    }
+    const bool prepared = checked && checked->graph;
+    auto proof = prepared ? std::move(checked->graph) : std::make_shared<Proof>(*this);
     // A checked root also has an attacking suffix. Its checks can be
     // needed repeatedly while minimising different blocking replies.
     if (upper_bounds && v.len>=96 && !long_line &&
         !history.restricted() && rules!=Rules::Legal)
         proof->keep_checks = &archive;
-    proof->rate_paths = upper_bounds && !cursor && line==ProofLine::Guide && !long_line &&
-                        rules!=Rules::Legal && v.len>=64 && v.len<128 &&
-                        !history.restricted() && !history.watch;
-    int id = proof->expand(b,turn,0,v.len,v);
+    const bool use_ratings = upper_bounds && !cursor && !long_line && (v.len<64 || line==ProofLine::Guide) &&
+                             rules!=Rules::Legal && Proof::rate_length(v.len) &&
+                             !history.restricted() && !history.watch;
+    if (!prepared) proof->rate_paths = use_ratings;
+    int id = prepared ? checked->root : proof->expand(b,turn,0,v.len,v);
     proof->measure_demand();
     if (cursor) *cursor = {proof,id};
-    const bool rated = proof->rate_paths && proof->nodes[id-1].rating>=0 &&
-                       proof->nodes[id-1].hand==b.hand[Attack];
+    const auto& root = proof->nodes[id-1];
+    // Each ply earns four points before the discounts for drops.
+    // In a long chase, repeated useful blocks can shrink this estimate
+    // too far. If less than a third survives, compare actual lengths
+    // locally instead. Neither choice affects the proof's upper bounds.
+    bool rated = use_ratings && root.rating>=0 && root.hand==b.hand[Attack] &&
+                 (v.len<128 || 3*root.rating>=4*v.len);
+    bool compare = rated && v.len<64;
     int left = v.len;
     std::vector<std::pair<Key,Hand>> route;
     for (;;) {
@@ -1080,8 +1076,22 @@ void Solver::Impl::recover(Board b, Side turn, Value v, Result& result, ProofLin
         if (turn==Defend && rated) {
             const auto& node = proof->nodes[id-1];
             auto [m,child] = proof->edges[node.offset+node.pick];
-            way.child = child;
-            way.move = m.code;
+            // A string of drops can make the physical longest line
+            // expensive to minimise. On a short proof accept the clean
+            // line only if it first replaces a drop by a substantial
+            // board continuation. A different drop may give away a
+            // crucial piece. way.len still bounds ALL replies.
+            if (compare && m.code!=way.move) {
+                Move old;
+                old.code = way.move;
+                rated = old.is_drop() && !m.is_drop() &&
+                        3*(proof->nodes[child-1].height+1)>=2*way.len;
+                compare = false;
+            }
+            if (rated) {
+                way.child = child;
+                way.move = m.code;
+            }
         } else if (turn==Defend && line==ProofLine::Guide)
             proof->guide(b,id,int(route.size()),way,
                          !upper_bounds ? Proof::Guide::Example :
@@ -1105,13 +1115,14 @@ void Solver::Impl::recover(Board b, Side turn, Value v, Result& result, ProofLin
             upper_bounds->push_back(score(way.len,spare));
         }
         b.play(turn,m);
-        result.pv.push_back(proof->mirrored ? m.mirrored() : m);
+        result.pv.push_back(m);
         turn = other(turn);
         left = way.len-1;
         id = way.child;
     }
     result.length = int(result.pv.size());
     result.surplus = b.hand[Attack] != 0;
+    if (previous) proof->remember(*previous);
 } catch (const std::bad_alloc&) {
     throw Stop{"proof memory"};
 }

@@ -1,212 +1,7 @@
-#include "route.hpp"
-#include <bitset>
+#include "engine.hpp"
+#include <unordered_set>
 
 namespace tsume::search {
-namespace {
-using Line = std::vector<Move>;
-using View = std::span<const Move>;
-
-unsigned move_pair(Move a, Move b) {
-    return unsigned(a.code)<<16 | b.code;
-}
-
-// Infer an exchange from a short scout. A close bishop check, a
-// capture along the diagonal and a return check can remove one pawn.
-// Restore the checking pieces, then lure another defender onto the ray.
-// Only the legal moves from the original position form the proposal.
-struct Diagonal {
-    Board b;
-    Budget& budget;
-    Line path;
-    std::bitset<1<<15> allowed[2];
-    std::unordered_set<unsigned> pairs;
-    int king, step, near;
-    View checks;
-
-    Diagonal(const Board& root, Budget& work) : b(root), budget(work) {}
-
-    bool play(Move hint) {
-        if (path.size()>=MaxPly-1) return false;
-        Side turn = Side(path.size()&1);
-        budget.visit(0);
-        MoveList list;
-        b.generate(turn,list);
-        Move m = list.find(hint.code);
-        if (!m) return false;
-        b.play(turn,m);
-        path.push_back(m);
-        return true;
-    }
-
-    // Away from the bishop exchange reuse the observed rook, lance
-    // and pawn drops and their order. Near the king allow new blocks.
-    bool restore(Key goal, Hand hand) {
-        auto expand = [&](RouteStep state, auto push) {
-            auto [q,side,depth,last,prev] = state;
-            MoveList legal;
-            q.generate(side,legal);
-            bool active = q.cell[near]==piece(Attack,Bishop);
-            for (Move m : legal) {
-                bool known = allowed[side][m.code];
-                if (side==Attack) {
-                    if (m.before==Lance || m.before==Pawn) {
-                        bool local = active && m.before==Lance && distance(m.to(),q.king[Defend])<=2
-                                     && (m.is_drop() || m.capture==Pawn);
-                        if (!known && !local) continue;
-                    } else if (m.before==Bishop) {
-                        if (m.from()!=near || m.to()!=king) continue;
-                    } else if (!known || raw(m.before)!=Rook) continue;
-                } else if (m.before==King) {
-                    if (!known && !(m.to()==last.to() && m.capture) &&
-                        !(active && distance(m.to(),king)<=2)) continue;
-                } else if (m.is_drop()) {
-                    bool slider = (m.before==Lance || m.before==Bishop || m.before==Rook) &&
-                        (allowed[Defend][Move::drop(Lance,m.to()).code] ||
-                         allowed[Defend][Move::drop(Bishop,m.to()).code]);
-                    if (!known && !(active && m.before==Pawn) && !slider) continue;
-                } else continue;
-                if (!active && m.is_drop() &&
-                    (last.is_drop() || (last.before==King && allowed[Defend][last.code])) &&
-                    !pairs.contains(move_pair(last,m))) continue;
-                push(m);
-            }
-        };
-        auto line = route(b,goal,hand,4096,64,budget,expand);
-        if (line.empty()) return false;
-        for (Move m : line) if (!play(m)) return false;
-        return true;
-    }
-
-    bool remove_pawn(int sq) {
-        Key goal = b.key ^ table::zobrist[b.cell[sq]][sq];
-        Hand hand = b.hand[Attack];
-        for (int i=0; i<6; ++i) {
-            Move m = checks[i];
-            if (i==2) m = Move(near,sq,Bishop,b.at(sq));
-            if (i==4) m = Move(sq,near,Bishop,0);
-            if (!play(m)) return false;
-        }
-        return restore(goal,hand);
-    }
-
-    // A distant check can induce a pawn block, BxP, +PxB. Seek a
-    // return to the original diagram with only the tokin relocated.
-    bool lure(int& last, int& period) {
-        struct Try { Move a,d,t,r; int score; };
-        Try best{};
-        MoveList list;
-        b.generate(Attack,list);
-        for (Move a : list) {
-            if (!a.is_drop() || a.before!=Bishop) continue;
-            int dist = distance(a.to(),king);
-            if (dist<3 || a.to()!=king+step*dist) continue;
-            Board q = b;
-            q.play(Attack,a);
-            MoveList replies;
-            q.generate(Defend,replies);
-            bool safe = true;
-            for (Move d : replies) if (d.to()==a.to() && d.capture) safe = false;
-            if (!safe) continue;
-            for (Move d : replies) {
-                if (!d.is_drop() || d.before!=Pawn) continue;
-                Board v = q;
-                v.play(Defend,d);
-                MoveList moves;
-                v.generate(Attack,moves);
-                Move t = moves.find(Move(a.to(),d.to(),Bishop,Pawn).code);
-                if (!t) continue;
-                v.play(Attack,t);
-                v.generate(Defend,moves);
-                for (Move r : moves) {
-                    if (r.to()!=d.to() || r.before!=Tokin || !r.capture) continue;
-                    int score = 100*distance(d.to(),king)-10*distance(a.to(),d.to())
-                              + int(rank(r.to())>rank(r.from()));
-                    if (score>best.score) best = {a,d,t,r,score};
-                }
-            }
-        }
-        if (!best.score) return false;
-        auto [a,d,t,r,score] = best;
-        Key goal = b.key_after(Defend,Move(r.from(),r.to(),Tokin,0));
-        Hand hand = b.hand[Attack];
-        if (!play(a) || !play(d) || !play(t) || !play(r)) return false;
-        if (last) period = (int(path.size())-last)/2;
-        last = int(path.size());
-        return restore(goal,hand);
-    }
-
-    Line project(View input, int& period) {
-        int n = int(input.size())-6;
-        for (int i=0; i<n; ++i) {
-            Move m = input[i];
-            if (i+32>=n) {
-                allowed[i&1].set(m.code);
-                if (i) pairs.insert(move_pair(input[i-1],m));
-            }
-            if (!play(m)) return {};
-        }
-        checks = input.last(6);
-        near = checks.front().to();
-        king = b.king[Defend];
-        step = near-king;
-        if (distance(near,king)!=1 || (std::abs(step)!=10 && std::abs(step)!=8)) return {};
-        int last = 0, lures = 0, span = 0;
-        for (int lap=0; lap<24; ++lap) {
-            int sq = king+2*step;
-            auto on_ray = [&] { return unsigned(sq)<81 && king+distance(king,sq)*step==sq; };
-            while (on_ray() && !b.cell[sq]) sq += step;
-            if (on_ray() && (b.cell[sq]==piece(Defend,Tokin) || b.cell[sq]==piece(Defend,Pawn))) {
-                if (!remove_pawn(sq)) break;
-            } else {
-                bool again = lure(last,span);
-                if (!again) break;
-                ++lures;
-            }
-        }
-        // The last circuit can change after the diagonal is cleared.
-        // Let the solver choose the continuation after the recapture.
-        if (lures<4 || last<260) return {};
-        path.resize(last);
-        period = span;
-        return std::move(path);
-    }
-};
-} // namespace
-
-bool new_diagonal(View prefix, std::vector<Key>& tried) {
-    if (prefix.size()<22 || prefix.size()%2) return false;
-    auto end = prefix.last(6);
-    Move a = end[0], take = end[2], back = end[4];
-    if (!a.is_drop() || a.before!=Bishop || take.from()!=a.to() || take.promotes() ||
-        (take.capture!=Tokin && take.capture!=Pawn) || back.from()!=take.to() ||
-        back.to()!=a.to() || back.promotes()) return false;
-    int rooks = 0;
-    Key h = 0;
-    for (Move m : prefix) {
-        if (m.is_drop() && m.before==Rook) ++rooks;
-        h = h*0xf1debcea2eef369bULL+m.code;
-    }
-    if (rooks<3 || std::find(tried.begin(),tried.end(),h)!=tried.end()) return false;
-    tried.push_back(h);
-    return true;
-}
-
-Line extend_diagonal(const Board& root, View prefix, int& period, Budget& budget) {
-    return Diagonal(root,budget).project(prefix,period);
-}
-
-Line diagonal_cycle(const Board& root, View path, int& period,
-                    std::vector<Key>& tried, Budget& budget) {
-    for (int n=22; n<=int(path.size()); n+=2) {
-        auto prefix = path.first(n);
-        if (!new_diagonal(prefix,tried)) continue;
-        auto line = extend_diagonal(root,prefix,period,budget);
-        if (!line.empty()) return line;
-        if (tried.size()>=8) break;
-    }
-    return {};
-}
-
 bool bishop_block(std::span<const LinePoint> line, int i) {
     if (i<1 || i+2>=int(line.size())) return false;
     Move a = line[i-1].move, d = line[i].move;
@@ -272,7 +67,7 @@ void Solver::Impl::seed_diagonal_pair(const Board& b, std::span<const LinePoint>
     seed_diagonal(b,line,i);
     // The last probe can expire with nearly every child proved.
     if (!raw_value(b,Defend).solved())
-        scout(b,Defend,0,Strategy::Retry,18'000'000,Inf,0,1);
+        scout(b,Defend,0,18'000'000,Inf);
 }
 
 // A distant bishop check often has dozens of blocks but each circuit
@@ -313,7 +108,7 @@ void Solver::Impl::seed_diagonal(const Board& b, std::span<const LinePoint> line
     auto solve = [&](Board& q, Side s, int effort) {
         auto v = raw_value(q,s);
         if (!v.solved() && budget.stats.nodes<stop)
-            v = scout(q,s,0,Strategy::Retry,effort,Inf,0,1);
+            v = scout(q,s,0,effort,Inf);
         return v;
     };
     auto visit = [&](auto& self, Board q, Move check, int depth) -> void {

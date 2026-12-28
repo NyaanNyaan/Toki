@@ -83,7 +83,7 @@ int Solver::Impl::prove_line_bounds(Board b, int last, std::span<const Move> lin
             int limit = group.claim(i)-1;
             if (reset.trace) {
                 auto& p = budget.progress;
-                p.bound_ply = i+1;
+                p.bound_ply = pos.search_ply+1;
                 p.bound_score = limit+1;
                 p.bound_main = m;
                 p.bound_trial = {};
@@ -103,6 +103,7 @@ int Solver::Impl::prove_line_bounds(Board b, int last, std::span<const Move> lin
                     MoveList checks;
                     pos.generate(Attack,checks);
                     for (Move x : checks) {
+                        auto active = budget.trial(pos,x);
                         Board q = pos;
                         q.play(Attack,x);
                         MoveList replies;
@@ -175,6 +176,7 @@ void Solver::Impl::resist_sacrifice(const Board& pos, std::span<const Move> line
         if (x.is_drop() || x.from()!=main.from() || x.to()==main.to() ||
             x.promotes()!=main.promotes() ||
             (line[1].to()!=x.to() && line[1].to()!=main.to())) continue;
+        auto active = budget.trial(pos,x);
         Board checked = pos;
         checked.play(Attack,x);
         Key key = position_key(checked.key,Defend);
@@ -184,7 +186,7 @@ void Solver::Impl::resist_sacrifice(const Board& pos, std::span<const Move> line
         if (known.matches(key,tag) && known.low>=goal+2) continue;
         checked.generate(Defend,legal);
         Move reply = legal.find(line[1].code);
-        if (!reply || scout(checked,Defend,0,Strategy::Escape,120'000,Inf).nomate()) continue;
+        if (!reply || scout(checked,Defend,0,120'000,Inf).nomate()) continue;
 
         struct Restore {
             Impl& e;
@@ -416,7 +418,7 @@ bool Solver::Impl::requires_prefix(Board b, int effort) {
     history.avoid_prefix();
     b.key ^= history.salt;
     ++budget.stats.return_tests;
-    if (scout(b,Defend,1,Strategy::Escape,effort,Inf).nomate()) {
+    if (scout(b,Defend,1,effort,Inf).nomate()) {
         ++budget.stats.return_cuts;
         return true;
     }
@@ -492,7 +494,7 @@ bool Solver::Impl::reduce_ray(const Board& b, int limit) {
         bool minimum(Board b) { return e.can(b,Attack,score(1,true),0); }
         bool refuted(const Board& b) {
             auto v = e.raw_value(b,Defend);
-            if (!v.solved()) v = e.scout(b,Defend,0,Strategy::Escape,8'000'000,Inf);
+            if (!v.solved()) v = e.scout(b,Defend,0,8'000'000,Inf);
             return v.nomate();
         }
     } probes{*this};

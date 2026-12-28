@@ -147,7 +147,7 @@ struct Solver::Impl::PawnReturn {
             q.play(Defend,d);
             e.fresh_scores(q);
             if (d==out) {
-                e.seed_line(q,Attack,line.subspan(1),Hint::Supplied);
+                e.seed_line(q,Attack,line.subspan(1));
                 if (!e.search_root(q,Attack).mate()) return false;
             } else if (!e.can(q,Attack,score(53),0)) return false;
         }

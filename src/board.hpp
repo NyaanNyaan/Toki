@@ -95,6 +95,8 @@ struct Move {
         if (!code) return {};
         return Move(is_drop() ? from() : mirror_file(from()),mirror_file(to()),before,capture,promotes());
     }
+    // Preserve the representative after a symmetric prefix.
+    constexpr bool second_wing() const { return code>mirrored().code; }
     std::string usi() const;
 };
 static_assert(sizeof(Move) == 4);
@@ -110,6 +112,11 @@ struct MoveList {
     Move* end() { return moves + size; }
     const Move* begin() const { return moves; }
     const Move* end() const { return moves + size; }
+    // Include moves onto the middle file from opposite sides.
+    void fold_mirrors() {
+        size = int(std::remove_if(begin(),end(),
+            [](Move m) { return m.second_wing(); }) - begin());
+    }
     Move find(std::uint16_t code) const {
         for (Move m : *this) if (m.code == code) return m;
         return {};
@@ -136,6 +143,16 @@ struct Board {
     int at(int sq) const { return kind(cell[sq]); }
 
     static Board parse(std::string_view sfen);
+    bool symmetric() const {
+        if (file(king[Defend])!=4) return false;
+        Bits pairs = occupied & ~table::files[4];
+        while (pairs) {
+            int t = pop(pairs), u = mirror_file(t);
+            if (cell[t]!=cell[u]) return false;
+            pairs ^= bit(u);
+        }
+        return true;
+    }
     Board mirrored() const {
         Board b;
         b.search_ply = search_ply;
@@ -151,7 +168,9 @@ struct Board {
     void validate(Side turn, bool require_check = true) const;
     void checks(MoveList& list) const;
     // Returns all squares attacked with the defending king removed.
-    Bits evasions(MoveList& list) const;
+    // The proof search wants captures before blocks, then every way of
+    // blocking a square together, starting next to the king.
+    Bits evasions(MoveList& list, bool near_first = false) const;
     // With drops disabled this still includes captures and board interpositions.
     bool has_evasion(bool allow_drops = true, bool allow_interpositions = true) const;
     // Precondition: m is a legal evasion. Test the square against all
@@ -168,9 +187,11 @@ struct Board {
     // Remove only checks refuted within a three-ply window. If surplus
     // is set, a mate in exactly three must leave material in hand.
     void filter_three_checks(MoveList& checks, bool surplus);
+    // A check and two king flights under an optimistic attack map.
+    void filter_five_checks(MoveList& checks) const;
     // A legal king move or capture after which every check passes that same
     // refutation test. No move means that a full search is needed.
-    Move four_ply_reply(bool surplus);
+    Move four_ply_reply(bool surplus, bool sparse = false);
     // Compatibility for callers which can use only a king flight.
     Move four_ply_flight(bool surplus);
     // An old flight outside the moving man's reach can only be covered
@@ -264,7 +285,8 @@ private:
     }
     bool pawn_mate(Side s, int dst) const;
     bool can_block_by_drop(int to) const;
-    template<bool Any> bool nonking_evasions(MoveList* list, Hand reserve, bool interpose = true) const;
+    template<bool Any> bool nonking_evasions(MoveList* list, Hand reserve, bool interpose = true,
+                                             bool near_first = false) const;
 };
 
 std::string square_name(int sq);

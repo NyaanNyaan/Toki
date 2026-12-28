@@ -13,13 +13,19 @@
 namespace tsume::search {
 using PN = std::uint32_t;
 constexpr PN Inf = 1'000'000'000;
+// Estimates are specific to both hands. Spread them out without
+// scattering wins and losses, which also apply to other hands.
+constexpr Key estimate_key(Key key, Hand hand) {
+    const Key h = Key(hand)*0x9e3779b97f4a7c15ULL;
+    return key^h^(h>>32);
+}
+
 constexpr std::uint16_t NoRep = 65535;
 // For a win, hand is the minimum attacking material needed for the proof.
 // For a loss, it is the maximum attacking material covered by the refutation.
 // lo..hi track the stack frames on which a conditional refutation depends.
 // In a private prefix table, hi=1 fixes the exact hand when any position
 // in the proof has a board in the prefix, including the terminal board.
-// Only for open DFPN entries, len is a hint about a possible king transposition.
 struct Value {
     PN pn, dn;
     Hand hand;
@@ -34,9 +40,8 @@ struct Value {
     bool nomate() const { return dn == 0; }
     bool solved() const { return !pn || !dn; }
     bool conditional() const { return lo != NoRep; }
-    // In unbounded DFPN, a disproof has no length. A one-bit flag in
-    // that field records whether it used a forbidden prefix or check.
-    // Window scores have a separate table and never use this predicate.
+    // In df-pn the only disproof flag allowed in the ordinary table
+    // is a forbidden prefix or check. Window scores use a separate table.
     bool independent_loss() const { return nomate() && !len && !conditional(); }
     void depend(const Value& v) {
         lo = std::min(lo,v.lo);
@@ -127,7 +132,7 @@ struct Slot {
             w &= 255;
             return w<128 ? w : (16+(w&15)) << (3+((w-128)>>4));
         }
-        return (w | (unsigned(data>>59)<<11)) + (type()==Win ? 64u : 4u);
+        return (w | (unsigned(data>>59)<<11)) + 64u;
     }
     Value read() const {
         Hand h = hand();
@@ -159,9 +164,10 @@ struct Slot {
     }
     static Slot make(Key key, const Value& v, unsigned weight) {
         assert(weight && !(v.hand & (~HandMask|Guard)));
+        assert(!v.nomate() || v.len<=1);
         Key tag = key & ~IndexBits;
         if (v.conditional()) {
-            assert(v.nomate() && v.lo<=v.hi && v.hi<MaxPly && v.len<=1);
+            assert(v.nomate() && v.lo<=v.hi && v.hi<MaxPly);
             unsigned h = encode_hand(v.hand);
             return {tag | Conditional | ((h&2047)<<2),
                     weight | (Key(v.lo)<<32) | (Key(v.hi)<<44) | (Key(h>>11)<<56) | (Key(v.len)<<62)};

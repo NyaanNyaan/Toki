@@ -28,18 +28,12 @@ bool Solver::Impl::open_siblings(const Board& root, Move main, int target) {
                       count(root.occupied)<=18;
     auto trial = wide ? std::make_unique<Impl>(int(std::min<std::size_t>(
         64,table.maximum*sizeof(Bucket)>>20))) : nullptr;
-    auto compare = [&](const Board& pos, Move check, std::uint16_t& reply) -> std::optional<bool> {
+    auto compare = [&](const Board& pos, std::uint16_t& reply) -> std::optional<bool> {
         auto& e = *trial;
         e.start(pos,budget.limits,true,rules);
         e.direct_window = true;
         e.wide_window = std::make_unique<WideOrder>();
         TrialBudget charge(budget,e.budget);
-        struct Restore {
-            Progress& p;
-            Move saved;
-            ~Restore() { p.branch = saved; }
-        } restore{e.budget.progress,e.budget.progress.branch};
-        e.budget.progress.branch = check;
 
         // A board interposition which is certainly not exempt can
         // replace a long list of possible drops. Split again after it,
@@ -111,6 +105,7 @@ bool Solver::Impl::open_siblings(const Board& root, Move main, int target) {
     bool all = true;
     for (Move x : checks) {
         if (x==main) continue; // The suffix already has its exact score.
+        auto active = budget.trial(root,x);
         Board q = root;
         q.play(Attack,x);
         Key key = position_key(q.key,Defend);
@@ -121,7 +116,7 @@ bool Solver::Impl::open_siblings(const Board& root, Move main, int target) {
         if (known.mate()) return false;
         if (trial) {
             std::uint16_t reply = 0;
-            if (auto wins = compare(q,x,reply)) {
+            if (auto wins = compare(q,reply)) {
                 if (*wins) return false;
                 auto loss = Value::lose(0);
                 loss.len = std::uint16_t(target); // strictly above target-2
@@ -167,7 +162,7 @@ bool Solver::Impl::recapture_escape(const Board& pos, int captured, bool nested)
         q.play(Defend,reply);
         auto known = raw_value(q,Attack);
         if (!known.solved() && nested && replies.size>1)
-            known = scout(q,Attack,0,Strategy::Escape,45'000,Inf,0,1,512);
+            known = scout(q,Attack,0,45'000,Inf);
         if (known.nomate()) return true;
         if (known.mate()) continue;
         MoveList checks;
@@ -178,7 +173,7 @@ bool Solver::Impl::recapture_escape(const Board& pos, int captured, bool nested)
             child.play(Attack,x);
             int effort = nested ? 18'500'000 :
                          x.is_drop() && x.before==captured ? 270'000 : 10'000'000;
-            auto v = scout(child,Defend,0,Strategy::Escape,effort,Inf,0,3,512);
+            auto v = scout(child,Defend,0,effort,Inf);
             if (v.nomate()) continue;
             if (nested || v.mate() || !recapture_escape(child,captured,true)) {
                 all = false;
@@ -365,10 +360,27 @@ bool Solver::Impl::split_attack(const Board& b, int target, std::span<const Move
         if (prior.solved()) return prior.mate();
     }
     Board copy = b;
-    if (depth>2 || target<score(16)) return can(copy,Attack,target,0,witness);
+    const bool sparse = !wide_window && !history.restricted() && !checking_retraces &&
+                        retraced.empty() && count(b.occupied)<24;
+    // In a sparse position a single stubborn check can keep the
+    // remaining king flights out of the search for a very long time.
+    // Only split a deeper window if a large shared search has stalled.
+    const bool deep = depth>=3 && depth<=5 && sparse && target>=score(26);
+    if ((depth>2 && !deep) || target<score(16)) return can(copy,Attack,target,0,witness);
     const auto begin = budget.stats.nodes;
     bool fits = false;
-    if (try_nodes(depth ? 6'000'000 : 5'500'000,[&] {
+    // Numerous checking drops benefit from sharing the first search.
+    // After splitting them, try each king flight comparatively cheaply
+    // before committing to the expensive ones.
+    // On a sparse board with little left in hand, a chain of checks
+    // can share most of the escape proof. Let the first search finish
+    // a short escape probe before splitting it into separate replies.
+    const bool chase = sparse && nonpawn_count(hand)<=1;
+    const int initial = chase ? 9'000'000 : 5'500'000;
+    const bool patient = deep || (sparse && target>=score(31));
+    const int trial = patient ? 4'000'000 : 800'000;
+    const int shared = deep ? 100'000'000 : depth ? 6'000'000 : initial;
+    if (try_nodes(shared,[&] {
         fits = can(copy,Attack,target,0,witness);
     })) return fits;
 
@@ -387,6 +399,7 @@ bool Solver::Impl::split_attack(const Board& b, int target, std::span<const Move
     window_moves(b,Attack,checks);
     for (Move x : checks) {
         if (!line.empty() && x==line.front()) continue;
+        auto active = budget.trial(b,x);
         Board q = b;
         q.play(Attack,x);
         const auto start = budget.stats.nodes;
@@ -395,7 +408,7 @@ bool Solver::Impl::split_attack(const Board& b, int target, std::span<const Move
         auto known = at_limit(child,h,Defend,target-2,1,1);
         if (known.nomate()) continue;
         if (known.mate()) return finish(x);
-        if (depth && try_nodes(3'000'000,[&] {
+        if (depth && try_nodes(patient ? 3'000'000 : trial,[&] {
             Board v = q;
             fits = can(v,Defend,target-2,0);
         })) {
@@ -403,12 +416,11 @@ bool Solver::Impl::split_attack(const Board& b, int target, std::span<const Move
             continue;
         }
 
-        // A drop or a lone moving block might be futile. Such replies
-        // only get to refute x in the full comparison below.
+        // Only ordinary replies supply unconditional lower bounds.
         MoveList replies;
         auto control = q.evasions(replies);
         Move* end = std::remove_if(replies.begin(),replies.end(),[&](Move d) {
-            return d.is_drop() || q.lone_interposition(d);
+            return d.is_drop() || q.lone_interposition(d) || longer_reply(q,d);
         });
         auto priority = [&](Move d) {
             // Try a possible reversal of two move pairs first. Even
@@ -425,12 +437,63 @@ bool Solver::Impl::split_attack(const Board& b, int target, std::span<const Move
         });
 
         Move escape{};
-        // Give the unresolved responses successively larger budgets.
-        // Reaching the last round (or a single remaining response)
-        // starts a full test, split again up to two move pairs deep.
-        for (int run : {4'000'000,16'000'000,64'000'000,0}) {
+        const bool distant = deep && x.is_drop() && distance(x.to(),q.king[Defend])>=3;
+        // A distant interposition can also prove resistance if BOTH
+        // tests fail. Either an earlier reply already exceeds the
+        // target, or the virtual capture exceeds that reply, making
+        // this a real block. The adjacent square has an additional
+        // short-recapture rule, so it cannot supply this certificate.
+        auto try_blocks = [&](int allowance) {
+            MoveList blocks;
+            q.generate(Defend,blocks);
+            int tried = 0;
+            Bits tested = 0, skip = 0;
+            for (Move d : blocks) {
+                if (!d.is_drop() || distance(d.to(),q.king[Defend])<2) continue;
+                const Bits square = bit(d.to());
+                if (skip & square) continue;
+                if (!(tested & square)) {
+                    tested |= square;
+                    Board test = q;
+                    bool free = false;
+                    if (!try_nodes(CheckScout,[&] { free = neutral(test,d,target-2,0); }) || free) {
+                        skip |= square;
+                        continue;
+                    }
+                }
+                Board next = q;
+                next.play(Defend,d);
+                if (try_nodes(allowance,[&] { fits = can(next,Attack,target-4,0); }) && !fits) {
+                    escape = d;
+                    return;
+                }
+                if (++tried==2) return;
+            }
+        };
+        // Each block trial can probe two different interpositions.
+        // Leave time to revisit unresolved flights. If neither a flight
+        // nor a block refutes the check, run the full test below.
+        const int extra = deep && !distant ? 64*trial : 0;
+        const int block_trial = 3*trial;
+        const int block_final = 24*trial;
+        for (int run : {trial,4*trial,16*trial,extra,0}) {
             Move* pending = replies.begin();
-            bool limited = run && end>pending+1;
+            bool limited = run && (end>pending+1 || distant);
+            if (distant && (!limited || run==4*trial)) {
+                try_blocks(limited ? block_trial : block_final);
+                if (escape) break;
+            }
+            if (deep && run==16*trial) {
+                // Captures and transposition hints have had two tries.
+                // Give flights towards open space a chance as well.
+                auto room = [&](Move d) {
+                    if (d.before!=King) return -1;
+                    int f = file(d.to()), r = rank(d.to());
+                    int centre = std::min(f,8-f)+std::min(r,8-r);
+                    return 2*centre+q.flight_count(d.to(),control);
+                };
+                std::stable_sort(replies.begin(),end,[&](Move a, Move b) { return room(a)>room(b); });
+            }
             for (auto it=replies.begin(); it!=end; ++it) {
                 Board next = q;
                 next.play(Defend,*it);
@@ -446,7 +509,11 @@ bool Solver::Impl::split_attack(const Board& b, int target, std::span<const Move
                 }
             }
             end = pending;
-            if (escape || end==replies.begin()) break;
+            if (escape || !limited) break;
+            if (end==replies.begin()) {
+                if (distant) try_blocks(block_final);
+                break;
+            }
         }
         if (escape) {
             auto low = Value::lose(0);
@@ -491,6 +558,7 @@ void Solver::Impl::forcing_checks(const Board& b, int target, std::uint64_t unti
     for (auto [x,d,y,priority] : plans) {
         auto now = budget.stats.nodes;
         if (now>=until) break;
+        auto active = budget.trial(b,x);
         Board q = b;
         q.play(Attack,x);
         const Hand h = q.hand[Attack];
@@ -574,6 +642,7 @@ bool Solver::Impl::split_defence(Board& b, int target, std::uint16_t* witness) {
         // than all king flights combined. Treat each legal drop as a
         // real reply. Failures still need the complete test below.
         for (Move d : replies) {
+            auto active = budget.trial(b,d);
             Board q = b;
             q.play(Defend,d);
             Key key = position_key(q.key,Attack);
@@ -586,6 +655,7 @@ bool Solver::Impl::split_defence(Board& b, int target, std::uint16_t* witness) {
     const auto until = budget.stats.nodes+215'000'000;
     for (Move d : replies) {
         if (d.is_drop() || b.lone_interposition(d)) continue;
+        auto active = budget.trial(b,d);
         Board q = b;
         q.play(Defend,d);
         if (at_limit(position_key(q.key,Attack),q.hand[Attack],Attack,target-2,1,1).solved())

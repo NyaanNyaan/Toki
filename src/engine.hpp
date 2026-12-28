@@ -87,7 +87,6 @@ inline Hand need_for_blocks(const Board& b) {
     return h;
 }
 
-std::vector<Move> drive_king(const Board& child, Move bishop, Move response);
 
 // Back up displaced checks when a proof line will be needed. The first
 // strategy in a long minimisation can also leave a copy of its checks.
@@ -117,16 +116,13 @@ struct Archive {
     std::vector<Record> records;
     std::vector<unsigned> top;
     bool enabled = false, checks_only = false;
-    // The initial proof and its table use the same coordinates. Only
-    // the first recovery needs to translate them back to the input.
-    bool mirrored = false;
     void clear_records() {
         checks_only = false;
         records.clear();
         top.clear();
     }
     void reset() {
-        enabled = mirrored = false;
+        enabled = false;
         clear_records();
     }
     // A legal mate from an attack node takes an odd number of plies.
@@ -153,11 +149,36 @@ struct Archive {
             r.link(large,std::exchange(head,++count));
         }
     }
+    // A long search may find its most expensive checks after the
+    // archive fills. Replace a shallow record in this bucket only.
+    // Its index supplies part of the key and must stay on the chain.
+    void replace(Key key, Value v) {
+        const auto buckets = unsigned(top.size());
+        Record* slot = nullptr;
+        for (unsigned i=top[key & (buckets-1)]; i; i=records[i-1].previous(buckets)) {
+            Record& r = records[i-1];
+            if (!((r.tag^key) & ~Key(buckets-1)) && (r.data & Slot::HandMask)==v.hand &&
+                bool(r.data & Record::fixed)==bool(v.hi)) {
+                if (r.len<=v.len) return;
+                slot = &r;
+                break;
+            }
+            if (r.len<v.len && (!slot || r.len<slot->len)) slot = &r;
+        }
+        if (!slot) return;
+        const auto prev = slot->previous(buckets);
+        *slot = {key,v.hand|(v.hi ? Record::fixed : 0),v.len,v.best};
+        slot->link(buckets,prev);
+    }
     void store(Key key, Value v) {
         if (enabled && !checks_only && records.size()>=capacity) retain_checks();
         if (enabled && checks_only) {
-            if (records.size()>=check_capacity || !costly(v.len)) return;
+            if (!costly(v.len)) return;
+            if (records.size()>=check_capacity) return replace(key,v);
         } else if (records.size()>=capacity) return;
+        append(key,v);
+    }
+    void append(Key key, Value v) {
         assert(!(v.hand & ~Slot::HandMask));
         if (top.empty()) top.resize(small);
         unsigned buckets = unsigned(top.size());
@@ -342,135 +363,11 @@ struct History {
     }
 };
 
-// In some chases the king can take either side of the same checking piece
-// and the next flight rejoins the other branch. Sample these paths before
-// changing the cost model. Check predictions are noisy in open positions.
-struct KingMerges {
-    static constexpr unsigned Sample = 175000;
-    static constexpr int Sampling = 0, Live = 32, Off = 64;
-    unsigned flights = 0, common = 0, joins = 0;
-    int phase = Sampling;
-    int mode(std::uint64_t nodes) {
-        if (phase==Sampling && nodes>=Sample)
-            phase = flights>=128 && common*16>=flights && joins*256>=flights ? Live : Off;
-        return phase;
-    }
-    // Store a king step as a signed square difference shifted to 1..21.
-    // Use separate hints while sampling, so a stale partial prediction
-    // cannot start a run of reduced estimates after the sample ends.
-    static int reply(int king, unsigned move, int phase) {
-        if (!move || int(move>>7)!=king) return 0;
-        return phase+int(move&127)-king+11;
-    }
-    bool observe(Move a, const Value& x, Move b, const Value& y, int mode) {
-        if (a.before!=King || b.before!=King || a.capture || b.capture) return false;
-        if (mode==Sampling) ++flights;
-        if (!x.best || x.best!=y.best) return false;
-        if (mode==Sampling) ++common;
-        if (x.len<=mode || y.len<=mode || a.to()+x.len!=b.to()+y.len) return false;
-        if (mode==Sampling) ++joins;
-        return true;
-    }
-};
-
-// Transpositions with different material do not necessarily have the same
-// result. Cache the successful *check* after a repeated local sequence,
-// never the verdict. A false hint is disproved like any other legal check.
-struct Patterns {
-    // The index already identifies at least the top 16 bits of the key.
-    // Keep the remaining 48 bits and the 16-bit check in one word.
-    using Hint = Key;
-    enum Source { Main, Local, Reply };
-    static constexpr int LocalStart = 1<<17;
-    static constexpr int ReplyStart = LocalStart+(1<<16);
-    static constexpr int HintCount = ReplyStart+(1<<16);
-    struct Free { void operator()(Hint* p) const { std::free(p); } };
-    std::unique_ptr<Hint[],Free> hints;
-    KingMerges merges;
-    Move path[MaxPly]{};
-    bool dense = false, asymmetric = false, dirty = false, replies_dirty = false;
-    void start(const Board& b) {
-        merges = {};
-        dense = count(b.side[Attack]) >= 20 && count(b.occupied) >= 32;
-        asymmetric = std::abs(count(b.side[Attack])-count(b.side[Defend])) >= 8;
-        if (!hints) {
-            hints.reset(static_cast<Hint*>(std::calloc(HintCount,sizeof(Hint))));
-            if (!hints) throw std::bad_alloc();
-        } else if (dirty || replies_dirty) {
-            auto start = dirty ? 0 : ReplyStart;
-            auto end = replies_dirty ? HintCount : ReplyStart;
-            std::memset(hints.get()+start,0,(end-start)*sizeof(Hint));
-            dirty = false;
-            replies_dirty = false;
-        }
-    }
-    static Key mix(Key key) {
-        return (0x1e0507792d555565ULL*key)^((key>>2)*0x3d52b541e372c351ULL);
-    }
-    Key signature(const Board& b, int ply) const {
-        // A crowded board gives rise to move transpositions and many
-        // near-identical defences. Match the last seven checks alone.
-        // Otherwise match five pairs of piece types and destinations.
-        if (ply < (dense ? 14 : 10)) return 0;
-        Key key = b.king[Defend] + 1;
-        if (dense) {
-            for (int i = ply-14; i < ply; i+=2) key = key*1000033 + path[i].code;
-        } else {
-            for (int i = ply-10; i < ply; ++i)
-                key = key*1000033 + (path[i].to()+128*path[i].before);
-        }
-        return mix(key);
-    }
-    Key recent(int king, int ply, bool ending) const {
-        if (!asymmetric || !ply) return 0;
-        Key key = king+1;
-        if (ending) return mix(key+81*path[ply-1].code+4433*ply);
-        if (ply < 4) return 0;
-        if (dense) {
-            for (int i = ply-4; i < ply; ++i) key = key*1000033 + path[i].to();
-        } else {
-            for (int i = ply-4; i < ply; i+=2)
-                key = key*1000033 + (path[i].to()+128*path[i].before);
-        }
-        return mix(key);
-    }
-    Key response(int king, Hand hand, int ply) const {
-        if (ply<3) return 0;
-        Key key = Key(king+1)*1000033 + hand;
-        for (int i=ply-3; i<ply; ++i) key = key*1000033 + path[i].code;
-        return mix(key);
-    }
-    static unsigned index(Key key, Source source) {
-        if (source==Main) return key>>47;
-        return (source==Local ? LocalStart : ReplyStart) + (key>>48);
-    }
-    void prefetch(Key key, Source source = Main) const {
-        if (key) __builtin_prefetch(&hints[index(key,source)],0,3);
-    }
-    std::uint16_t predict(Key key, Source source = Main) const {
-        Hint e = hints[index(key,source)];
-        return (e & ~Key{0xffff}) == (key<<16) ? std::uint16_t(e) : 0;
-    }
-    void remember(Key key, std::uint16_t move, Source source = Main) {
-        assert(key && move);
-        if (source==Reply) replies_dirty = true;
-        else dirty = true;
-        hints[index(key,source)] = (key<<16) | move;
-    }
-};
-
 struct Item {
     Move move;
     Value val;
     int order;
 };
-// A local return point for one df-pn descent. An independent trial is
-// allowed to outlast its parent's slice, never the caller's budget.
-struct CheckSlice {
-    std::uint64_t until = std::numeric_limits<std::uint64_t>::max();
-    bool trial = false;
-};
-struct NoSlice {};
 struct Frame {
     // A long chase usually has very few legal moves. Keep these children
     // together and allocate storage for wider branches only when needed.
@@ -489,7 +386,11 @@ struct Frame {
     }
 };
 struct Stop { const char* reason; };
+struct CheckHints;
 struct Budget {
+    // Independent tables within this request may share move-ordering
+    // statistics. TrialBudget copies this handle, never a proof.
+    std::shared_ptr<CheckHints> scout_hints;
     Limits limits;
     Stats stats;
     // Each fresh set of tables starts its own sampling cadence. Keep
@@ -502,16 +403,39 @@ struct Budget {
     using Observer = std::function<void(const Stats&, const Progress&)>;
     const Observer* observer = nullptr;
     Progress progress{};
+    // A checked root is removed while verifying its attacking continuation.
+    // The GUI always numbers moves from the original position.
+    int line_offset = 0;
+    std::span<const Move> guide{};
+    // The line under construction during optimal play, or the complete
+    // tied candidate under inspection during verification.
+    const std::vector<Move>* candidate = nullptr;
+    Move initial_reply{};
     std::uint64_t interval = 0, next_report = 0;
     void mark(const char* phase, int ply = 0, Move main = {}, Move branch = {}) {
         if (!observer) return;
         progress.phase = phase;
-        progress.ply = ply;
+        progress.ply = ply ? ply+line_offset : 0;
         progress.main = main;
         progress.branch = branch;
     }
+    // Expose the move actually being tried at the announced position.
+    // Keep it through nested searches and restore it on a local cutoff.
+    struct TrialMove {
+        Move* slot;
+        ~TrialMove() { if (slot) *slot = {}; }
+    };
+    [[nodiscard]] TrialMove trial(const Board& b, Move m) {
+        if (!observer) return {nullptr};
+        bool bound = progress.bound_ply!=0;
+        auto& move = bound ? progress.bound_trial : progress.branch;
+        if (move || b.search_ply+1!=(bound ? progress.bound_ply : progress.ply)) return {nullptr};
+        move = m;
+        return {&move};
+    }
     std::uint64_t depth_after = 0;
     void init(Limits lim) {
+        scout_hints.reset();
         limits = lim;
         stats = {};
         origin = {};
@@ -725,86 +649,34 @@ struct Bounds {
     }
 };
 
-void sample_rooks(std::span<const Move>, std::vector<Move>&);
-std::vector<Move> pawn_row(const Board&, std::span<const std::vector<Move>>, int&, Budget&);
-std::vector<Move> knight_circuit(const Board&, std::span<const Move>, int&, Budget&);
-std::vector<Move> knight_blocks(const Board&, std::span<const Move>, int&, Budget&);
-std::vector<Move> lance_cycle(const Board&, std::span<const Move>, int&, std::vector<Key>&, Budget&);
-bool new_diagonal(std::span<const Move>, std::vector<Key>&);
-std::vector<Move> extend_diagonal(const Board&, std::span<const Move>, int&, Budget&);
-std::vector<Move> diagonal_cycle(const Board&, std::span<const Move>, int&, std::vector<Key>&, Budget&);
-std::vector<Move> parallel_rays(const Board&, int&, Budget&);
-std::vector<Move> rook_return(const Board&, std::span<const Move>, int&, std::vector<Key>&, Budget&);
 inline bool horses_and_dragon(const Board& b) {
     auto promoted = b.pieces[Attack][King];
     return many(b.pieces[Attack][Bishop]&promoted) && (b.pieces[Attack][Rook]&promoted);
 }
-std::vector<Move> lance_file(const Board&, std::span<const Move>, int&, std::vector<Key>&, Budget&);
 struct LinePoint { Key key; Hand hand; Move move; };
 bool bishop_block(std::span<const LinePoint>, int);
-std::vector<Move> horse_saw(const Board&, std::span<const Move>, std::span<const Move>, Budget&);
-
-// The block moves a guard while the checking pieces repeat a circuit.
-// Test the end of each such circuit before spending time on the next one.
-struct GoldRelay {
-    struct Lap { int start, end; };
-    std::vector<Lap> changes;
-    std::vector<Move> observed;
-    bool tried = false;
-    std::vector<Move> extend(const Board&, int& period, Budget&);
-};
-
-// Two consecutive horse moves advance one square along a diagonal.
-// Slider exchanges take place between the moves. At a turning point
-// the horse steps out onto a parallel diagonal, then steps back.
-struct HorseRoute {
-    using Line = std::vector<Move>;
-    struct Ending { Board board; Line line; };
-    Line entry, first_leg, second_leg, approach, outward, inward;
-    int start = None, step = 0, stride = 0, shift = 0, far = 0;
-    void observe(std::span<const Move>);
-    std::vector<Ending> extend(const Board&, Budget&) const;
-    int period() const { return int(first_leg.size()+second_leg.size()+2)/2; }
-};
 
 }  // namespace search
 
+// Hints for stepping through a diagram in a GUI. No engine, raw TT,
+// disproof, analysis bound or game history survives in this object.
+struct Solver::Checks : search::Archive {
+    search::Value hint(const Board&, Side, int left) const;
+};
+
 struct Solver::Impl {
-    enum class Strategy { Solve, Window, Escape, ShortEscape, Retry, Open, HorseSaw, Tactical, Rivals };
     struct Proof;
+    // A checked root can reuse a full strategy once every reachable
+    // return to the supplied prefix has been ruled out.
+    struct CheckedProof {
+        std::shared_ptr<Proof> graph;
+        int root = 0;
+    };
     struct Refutation;
     struct EscapeSet;
     struct ResistanceSet;
     struct Alternative;
     struct Guidance;
-    struct Trace;
-    struct Chase;
-    enum class Circuit { Off, TwoHorses, RookChase };
-    std::vector<Move> bridge(const Board&, const Board&, Circuit);
-    struct PawnRun {
-        std::vector<Move> entry;
-        std::vector<int> targets;
-        void observe(const Board&, std::span<const Move>);
-        std::vector<Move> extend(Impl&, const Board&, int& period) const;
-    };
-    // Look for a reversible circuit around the king while the other
-    // horse advances one step at a time. All moves are proposals.
-    struct HorseShuttle {
-        using Line = std::vector<Move>;
-        Line start, restore;
-        std::vector<int> walk;
-        int block = None, companion = None;
-        void observe(const Board&, std::span<const Move>, std::vector<Key>&, search::Budget&);
-        Line extend(Impl&, const Board&, int& period) const;
-    private:
-        bool stairs(Board, int tip, int prev, search::Budget&);
-        bool clear(const Board&, int old, int tip, int from, int sq, int take, search::Budget&);
-    };
-    // Only installed during the first scout of a plain attacking solve.
-    Trace* trace = nullptr;
-    int sample_depth = MaxPly;
-    void observe_cycle(int ply);
-    search::Value cycle_scout(Board& root, bool& retry);
     static bool few_slider_drops(const Board& b);
     static constexpr int DropProbe = 2'500'000;
     struct EscapePoint { Board position; Move reply; };
@@ -851,12 +723,18 @@ struct Solver::Impl {
     search::Table table;
     search::Path path;
     search::History history;
-    search::Patterns patterns;
+    Move search_path[MaxPly]{};
     search::Budget budget;
     search::Bounds bounds;
     search::WindowPath window_path;
     search::LineProof* joint = nullptr;
     bool long_line = false;
+    // Only active while proving an unrestricted guide from the leaves.
+    // Never use the progress display to select a search strategy.
+    struct Guide {
+        int plies = 0;
+        int extra_nodes = 0;
+    } refinement;
     // Kept across fresh_scores(), including the first pass before any
     // delayed circuit has been detected and the real-game rechecks.
     bool checking_retraces = false;
@@ -976,8 +854,10 @@ struct Solver::Impl {
         void update(int king, Side side, Move m, bool good);
     };
     std::unique_ptr<WideOrder> wide_window;
-    int probe_nodes = 0; // shared allowance for the immediate children of a direct window
+    search::Value six_ply(Board&, int limit, int ply, const MoveList&, Bits);
     static constexpr int CheckScout = 524'288;
+    bool short_solution(const Board&, Side, int ceiling, Result&, int nodes = 4*CheckScout);
+    int probe_nodes = 0; // shared allowance for the immediate children of a direct window
     bool open_kings = false;
     // In a short window a disproof needs only a few successful escapes.
     // With a prefix, keep the earlier scout. A disproof for all lengths
@@ -987,18 +867,7 @@ struct Solver::Impl {
                (limit < search::score(22) && !checking_retraces && !history.restricted()) ||
                (open_kings && limit <= search::score(28));
     }
-    Strategy strategy = Strategy::Solve;
-    search::PN escape_cap = 32;
-    search::PN reply_width = 1;
-    bool weigh_flights = false;
-    void set_strategy(Strategy mode, int effort = 0) {
-        strategy = mode;
-        // With time for a large refutation, distinguish the cost of
-        // expensive siblings. A wide search can also compare several
-        // blocking pieces before committing to the first one.
-        escape_cap = mode==Strategy::Tactical ? 8 : effort >= search::LongEscape ? 512 : 32;
-        reply_width = mode==Strategy::ShortEscape ? 2 : effort >= search::WideEscape ? 6 : 1;
-    }
+    bool fold_checks = false;
     Rules rules = Rules::Tsume;
     // Only the piece giving check can neutralise a block in standard
     // play. A discovered check belongs to the exposed slider.
@@ -1032,10 +901,10 @@ struct Solver::Impl {
         trying_window = replaying = comparing_blocks = false;
         frame_offset = 0;
         direct_window = false;
+        fold_checks = false;
         wide_window.reset();
         probe_nodes = 0;
         open_kings = pos.king[Attack]!=None && count(pos.occupied)<24;
-        set_strategy(Strategy::Solve);
         budget.init(limits);
         archive.reset();
         checked_escapes.clear();
@@ -1058,46 +927,40 @@ struct Solver::Impl {
         // table, but independent of previous problems in the same batch.
         history.attempts = 0;
         retraced.clear();
-        patterns.start(pos);
-        if (analytical) patterns.merges.phase = search::KingMerges::Off;
     }
 
     search::Value probe(Key key, Hand h, int ply, search::PN pn = 1, search::PN dn = 1);
     search::Value probe_child(Key key, Hand h, int ply, search::PN pn, Move candidate, bool restricted);
     void save(Key key, const search::Value& v, int ply, std::uint64_t effort);
-    enum class Pass { General, Direct, Tactical, Rivals, Virtual };
-    template<Pass P>
-    using Slice = std::conditional_t<P==Pass::Rivals,search::CheckSlice,search::NoSlice>;
+    enum class Pass { General, Direct, Virtual, Restart, Tactical, Main };
     template<Side S, Pass P = Pass::General>
-    search::Value dfpn(Board& b, int ply, search::PN thp, search::PN thd, int prior = -1,
-                       Slice<P> slice = {});
+    search::Value dfpn(Board& b, int ply, search::PN thp, search::PN thd, bool symmetric = false,
+                       search::CheckHints* hints = nullptr);
+    template<Pass P> bool scheduled() const { return false; }
+    static void exclude(const Board&, Side, MoveList&) {}
+    static void mark_exclusion(const Board&, Side, Hand, search::Value&) {}
     search::Value root_passes(Board& b, Side turn, search::PN threshold);
+    search::Value main_passes(Board&, Side, std::shared_ptr<search::CheckHints>&, std::uint64_t);
     search::Value search_root(Board& b, Side turn);
     search::Value initial_proof(Board& b, Side turn, bool limited = false);
-    // Independent proofs of checks and all their replies on open boards.
-    std::vector<Move> lure(const Board&);
-    std::optional<search::Value> opening(const Board&);
-    std::optional<search::Value> follow(const Board&, std::span<const Move> hint);
-    std::optional<search::Value> bishop_check(const Board&, Move check);
+    void confirm_prefix(Board, Side, search::Value, const search::History*, CheckedProof&,
+                        const Checks* = nullptr);
     void retain_strategy(Board, search::Value, search::Archive& retained);
     bool repair_strategy(Board, std::span<const Move> hint, int target, int block = -1,
                          search::PN sibling_cap = 0, std::vector<Move>* earlier_replies = nullptr);
     bool sparse_upper(const Board&, int target);
-    search::Value separate(const Board&, Side);
     Move tactical_escape(Board, bool direct = false);
-    enum class Hint { Projection, Captures, Relay, Exhaustion, Excursion, LongCycle,
-                      HorseShuttle, PawnRun, KnightBlocks, RookReturn, LanceFile, Supplied };
     // A refuted suffix can make further work on a supplied line
     // unproductive. In that case request an ordinary root search.
-    bool seed_line(Board b, Side turn, std::span<const Move> hint, Hint source = Hint::Projection);
+    bool seed_line(Board b, Side turn, std::span<const Move> hint);
     void seed_diagonal(const Board&, std::span<const search::LinePoint>, int);
     void seed_diagonal_pair(const Board&, std::span<const search::LinePoint>, int);
     bool start_diagonal(const Board&, std::span<const search::LinePoint>);
     void seed_file(const Board&, std::span<const search::LinePoint>, int, int levels = 2);
     void seed_escapes(Board, std::span<const Move> replies);
     void try_promotion(Board, std::span<const Move> line);
-    search::Value scout(Board b, Side turn, int ply, Strategy, int nodes, search::PN threshold,
-                        int horizon = 0, int width = 0, search::PN sibling_cap = 0);
+    search::Value scout(Board b, Side turn, int ply, int nodes, search::PN threshold,
+                        int horizon = 0);
     bool escapes(Board b, int plies = 0, int cap = 0);
     bool quick_win(Board, int limit, int effort, Move placement = {},
                    std::span<const Move> continuation = {});
@@ -1115,12 +978,12 @@ struct Solver::Impl {
         // defences. Keep just its moves and bounds for historical scoring.
         Result physical{};
         std::vector<int> upper{};
-        int child(int parent, Move move) const;
-        Move advance(const Board&, Side, std::span<const Move> prefix, const MoveList&, int cap);
-        Move alternative(Board before, int parent, Move selected, int cap);
+        struct Branch { Move move; int child, upper; };
+        int upper_bound(int node, Side, Hand attack, Hand defence, int ply) const;
+        std::vector<Branch> branches(const Board&, Side, int node, int ply) const;
     };
     void recover(Board, Side, search::Value, Result&, ProofLine, std::vector<int>* upper = nullptr,
-                 Cursor* = nullptr);
+                 Cursor* = nullptr, CheckedProof* = nullptr, Previous* = nullptr);
     void refute(Board&, Side, search::Value, const EscapePlan* plan = nullptr);
     search::Value restore_check(Board b, int remaining, int base);
     void audit_escape(Board&, std::span<const EscapePoint>);
@@ -1199,6 +1062,7 @@ struct Solver::Impl {
     static constexpr int RefinementLevels = 3;
     void shorten_guide(Board, Side, Result&, std::vector<int>& upper);
     bool flight_bound(const Board&, int& guess, int high, Move& reply);
+    bool fit_alternatives(Board&, Move principal, int target, bool pawn_block);
     bool refine_replies(Board&, Move principal, int target, int levels, std::uint16_t* witness = nullptr,
                         std::span<const Loop> known = {}, std::span<const Move> supplied = {});
     std::optional<bool> retry_blocks(const Board&, Move principal, int target, std::uint16_t* witness,
@@ -1209,6 +1073,8 @@ struct Solver::Impl {
     void follow_reply(Board, Move, int at, int target);
     int refine_proof(Board b, Side, search::Value root, int sufficient = -2, int levels = 0,
                      std::vector<Move>* verified = nullptr);
+    int rival_score(const Board&, Move, int low, int high, int levels);
+    bool fresh_upper(Board, int target, int nodes);
     bool fragment_within(Board, search::Value, int sufficient, int levels);
     bool reply_within(Board end, std::span<const Move>, std::span<const int> upper,
                       int sufficient, int levels, bool terminal = true);
@@ -1220,6 +1086,7 @@ struct Solver::Impl {
     std::uint16_t hint(const Board&, Side);
     search::Value raw_value(const Board&, Side);
     bool futile(Board&, Move, int upper);
+    bool futile(Board&, Move, int upper, bool& whole_square);
     enum class Continuation { CommonFinish, CommonPath, SameMoves, Join, JoinAll };
     bool same_continuation(Board&, Board&, Side, int value, int ply,
                            Continuation, Notice* pair = nullptr);
@@ -1241,7 +1108,7 @@ struct Solver::Impl {
     void fresh_scores(const Board&);
     int alternative_score(Board&, int upper);
     bool alternatives(Board&, std::span<const Move>, int at, const VerifyOptions&, Verification&,
-                      Alternative*, TiedMoves* shared = nullptr);
+                      Alternative*, TiedMoves* shared = nullptr, Move resume_after = {});
     bool check_siblings(const Board&, std::span<const Move> line);
     bool resist_siblings(const Board&, std::span<const Move> line, int at, int target);
     bool resist_route(Board, std::span<const Move> line, std::span<Move> plan, int until);
@@ -1258,15 +1125,18 @@ struct Solver::Impl {
     bool before_exchange(const Board&, std::span<const Move> line, int value);
     bool recapture_escape(const Board&, int captured, bool nested = false);
     bool verify_line(Board, std::span<const Move>, const VerifyOptions&, Verification&,
-                     Alternative* = nullptr, int trial_before = 0, bool fixed_first = false);
+                     Alternative* = nullptr, int trial_before = 0, bool fixed_first = false,
+                     int checked_prefix = 0);
     bool verify_recorded(const Board&, std::span<const Move>, const VerifyOptions&, Verification&,
                          Alternative* = nullptr, bool fixed_first = false);
-    bool find_line(Board, std::vector<Move>, const VerifyOptions&, Verification&, Alternative*, int fixed = 0);
+    bool find_line(Board, std::vector<Move>, const VerifyOptions&, Verification&, Alternative*,
+                   int fixed, int checked_prefix);
 
     void assess(const Board&, Side, const Options&, Analysis&);
     void limited_line(Board, Side, int limit, Cursor, Analysis&, std::vector<int> upper = {});
     struct Shortcuts;
-    void optimize_variations(const Board&, Side, int limit, Analysis&);
+    struct Limited;
+    void reduce_strategy(const Board&, Side, int limit, const Cursor&, Analysis&);
     int refine_path(Board, Side, Result, std::vector<int>, int, int, std::vector<Move>*,
                     int ceiling = search::Infinity);
     bool discount_extension(Board end, std::span<const Move>, int begin, int offset, bool verified);

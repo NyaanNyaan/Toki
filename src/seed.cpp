@@ -36,15 +36,12 @@ void Solver::Impl::seed_escapes(Board b, std::span<const Move> replies) {
         struct Restore {
             Impl& e;
             std::unique_ptr<History> old;
-            Strategy strategy;
             ~Restore() {
                 e.joint = nullptr;
                 old->attempts = e.history.attempts;
                 e.history = *old;
-                e.set_strategy(strategy,strategy==Strategy::Escape ? WideEscape : 0);
             }
-        } restore{*this,std::make_unique<History>(history),strategy};
-        set_strategy(Strategy::Solve);
+        } restore{*this,std::make_unique<History>(history)};
         history.reset();
         for (int i=0; i<size; ++i) {
             const auto& pos = points[i].position;
@@ -60,7 +57,7 @@ void Solver::Impl::seed_escapes(Board b, std::span<const Move> replies) {
             int effort = std::min(32'000'000,int(end-budget.stats.nodes));
             // scout starts by generating all checks. A root table probe
             // here would incorrectly accept the assumption itself.
-            if (!scout(q,Attack,0,Strategy::Escape,effort,Inf).nomate()) break;
+            if (!scout(q,Attack,0,effort,Inf).nomate()) break;
             if (archive.enabled) audit_escape(q,points);
             if (group.first>=i) certified = i;
         }
@@ -95,7 +92,7 @@ void Solver::Impl::try_promotion(Board b, std::span<const Move> line) {
     if (!other) return;
     b.play(Attack,other);
     if (raw_value(b,Defend).solved() ||
-        scout(b,Defend,0,Strategy::Escape,3'000'000,Inf).solved()) return;
+        scout(b,Defend,0,3'000'000,Inf).solved()) return;
     seed_escapes(b,line.subspan(1));
 }
 
@@ -107,7 +104,6 @@ struct Solver::Impl::Guidance {
     std::vector<LinePoint> line;
     // A projection stops at the last knight exchange. Allow a little
     // more work at each possible exit when no finish was supplied.
-    bool knight_blocks;
     static constexpr int Probe = 30'000;
     static constexpr int Variation = 16'000'000;
     static constexpr int MinLength = 10;
@@ -129,7 +125,7 @@ struct Solver::Impl::Guidance {
         auto trial = [&](const Board& child, Side side, int index) {
             if (!started) {
                 int effort = int(std::min<std::uint64_t>(Probe,end-nodes()));
-                if (engine.scout(b,turn,0,Strategy::Solve,effort,Inf).solved()) return true;
+                if (engine.scout(b,turn,0,effort,Inf).solved()) return true;
                 end = std::min(end,nodes()+Variation);
                 started = true;
             }
@@ -171,8 +167,7 @@ struct Solver::Impl::Guidance {
         }
     }
 
-    void replay(Board b, Side turn, int i, int level, std::uint64_t end,
-                Strategy mode = Strategy::Solve) {
+    void replay(Board b, Side turn, int i, int level, std::uint64_t end) {
         struct Step { int index; Move move; };
         std::vector<Step> steps;
         auto& legal = engine.frame(0).moves();
@@ -195,7 +190,7 @@ struct Solver::Impl::Guidance {
             prepare(b,turn,i,level,end);
             if (nodes()>=end) break;
             if (!engine.raw_value(b,turn).solved() &&
-                !engine.scout(b,turn,0,mode,int(end-nodes()),Inf).solved()) break;
+                !engine.scout(b,turn,0,int(end-nodes()),Inf).solved()) break;
             if (steps.empty()) break;
             turn = other(turn);
             i = steps.back().index;
@@ -270,7 +265,6 @@ struct Solver::Impl::Guidance {
     }
 
     // Defer further drops after three unresolved replies on horse checks.
-    static constexpr int Width = 3;
 
     // After a successful attack, look for an earlier opportunity to
     // check. The king has returned, but one or two more pieces are
@@ -294,8 +288,8 @@ struct Solver::Impl::Guidance {
             }
             if (key!=b.key) continue;
             auto v = engine.raw_value(q,Attack);
-            int effort = knight_blocks ? 650'000 : 600'000;
-            if (!v.solved()) v = engine.scout(q,Attack,0,Strategy::Retry,effort,Inf,0,Width);
+            int effort = 600'000;
+            if (!v.solved()) v = engine.scout(q,Attack,0,effort,Inf);
             if (!v.mate()) return 0;
             b = q;
             return j;
@@ -340,7 +334,7 @@ struct Solver::Impl::Guidance {
                     copy.hand[Defend] -= unit(Pawn)*n;
                     copy.hand[Attack] += unit(Pawn)*n;
                     if (!engine.raw_value(copy,turn).solved())
-                        engine.scout(copy,turn,0,Strategy::HorseSaw,12'000,Inf,0,Width);
+                        engine.scout(copy,turn,0,12'000,Inf);
                 }
                 turn = other(turn);
                 b.undo(turn,line[j-1].move);
@@ -414,7 +408,7 @@ struct Solver::Impl::Guidance {
                 }
                 if (paths.empty()) continue;
                 // Longer delays first. Only solve the common start once.
-                int effort = knight_blocks ? 100'000 : 80'000;
+                int effort = 80'000;
                 for (int k=int(paths.size())-1; k>=0; --k) {
                     auto& steps = paths[k];
                     int start = k ? int(paths[k-1].size())-(j-i) : 0;
@@ -424,7 +418,7 @@ struct Solver::Impl::Guidance {
                     for (int z=end-1; z>=start; --z) {
                         Side turn = (z&1) ? Defend : Attack;
                         if (!engine.raw_value(steps[z],turn).solved())
-                            engine.scout(steps[z],turn,0,Strategy::HorseSaw,effort,Inf,0,Width);
+                            engine.scout(steps[z],turn,0,effort,Inf);
                     }
                 }
                 return;
@@ -442,24 +436,24 @@ struct Solver::Impl::Guidance {
             turn = other(turn);
             b.undo(turn,line[i].move);
         };
-        if (!knight_blocks) retreat();
+        retreat();
         while (i>0) {
             if (probe_root()) return true;
             auto v = engine.raw_value(b,turn);
             if (i==size() && !v.solved()) {
                 // There is no recorded finish beyond the last exchange.
                 assert(turn==Attack);
-                v = engine.scout(b,turn,0,Strategy::Solve,800'000,Inf);
+                v = engine.scout(b,turn,0,800'000,Inf);
             }
             auto probe = [&](int effort) {
-                return engine.scout(b,turn,0,Strategy::HorseSaw,effort,Inf,0,Width);
+                return engine.scout(b,turn,0,effort,Inf);
             };
             if (!v.solved()) v = probe(Probe);
             if (!v.solved()) {
                 if (probe_root()) return true;
                 if (turn==Defend) {
                     swap_laps(b,i);
-                    variations(b,i,Strategy::HorseSaw);
+                    variations(b,i);
                     horse_returns(b,i);
                     v = probe(130'000);
                 } else v = probe(2'000'000);
@@ -516,7 +510,7 @@ struct Solver::Impl::Guidance {
     // In a long recorded solution the intended continuation is often
     // still playable after a different block. Spend a small, shared
     // allowance on these proposals. No recursive preparation here.
-    void variations(const Board& b, int i, Strategy mode) {
+    void variations(const Board& b, int i) {
         if (i+MinLength>=size()) return;
         MoveList replies;
         b.generate(Defend,replies);
@@ -531,10 +525,10 @@ struct Solver::Impl::Guidance {
             // A different piece on the intended square, or the same
             // flight/capture two plies early.
             if (d.to()==line[i].move.to())
-                replay(child,Attack,i+1,Levels,stop,mode);
+                replay(child,Attack,i+1,Levels,stop);
             Move next = line[i+2].move;
             if (nodes()<stop && d.before==next.before && d.to()==next.to())
-                replay(child,Attack,i+3,Levels,stop,mode);
+                replay(child,Attack,i+3,Levels,stop);
             if (!d.is_drop() || nodes()>=stop) continue;
             // After a drop and checking capture, try the original
             // defence. Both players keep the real changes of material.
@@ -546,7 +540,7 @@ struct Solver::Impl::Guidance {
                 Board after = child;
                 after.play(Attack,a);
                 if (!engine.raw_value(after,Defend).solved())
-                    replay(after,Defend,i,Levels,stop,mode);
+                    replay(after,Defend,i,Levels,stop);
             }
         }
     }
@@ -554,25 +548,20 @@ struct Solver::Impl::Guidance {
 
 // Solve each suffix independently in reverse. The line may stop early or
 // contain losing checks. Rebuild move metadata from the legal move list.
-bool Solver::Impl::seed_line(Board b, Side turn, std::span<const Move> hint, Hint source) {
+bool Solver::Impl::seed_line(Board b, Side turn, std::span<const Move> hint) {
     if (hint.size()>=MaxPly) throw std::invalid_argument("line too long");
-    const bool escape = strategy==Strategy::Escape;
     const Board initial = b;
     const Side first = turn;
-    Guidance guide{*this,{},source==Hint::KnightBlocks};
+    Guidance guide{*this,{}};
     guide.line.reserve(hint.size());
     auto& legal = frame(0).moves();
-    const bool shuttle = source==Hint::HorseShuttle;
-    const bool run = source==Hint::PawnRun;
-    const bool detailed = source==Hint::Supplied || source==Hint::LongCycle ||
-                          source==Hint::RookReturn || source==Hint::LanceFile || shuttle || run;
     int pawn_takes = 0, paired_drops = 0, rook_trades = 0, lance_pairs = 0;
     for (Move candidate : hint) {
-        if (!escape) budget.visit(0,&b);
+        budget.visit(0,&b);
         b.generate(turn,legal);
         Move m = legal.find(candidate.code);
         if (!m) throw std::invalid_argument("illegal hint at ply "+std::to_string(guide.size()+1));
-        if (detailed && guide.size()) {
+        if (guide.size()) {
             Move prev = guide.line.back().move;
             if (turn==Defend && m.before==Pawn && m.capture==Horse &&
                 m.to()==prev.to() && distance(m.to(),b.king[Defend])>=3) ++pawn_takes;
@@ -595,12 +584,10 @@ bool Solver::Impl::seed_line(Board b, Side turn, std::span<const Move> hint, Hin
     // A cooperative rejoin can leave a hanging checker. Look for an
     // immediate escape before proving a long suffix that the defender
     // need never enter. Validate the entire hint even on an early hit.
-    if (source==Hint::Supplied && !escape && first==Defend && history.end>=0 &&
+    if (first==Defend && history.end>=0 &&
         !history.verified && !history.prior &&
-        scout(initial,first,0,Strategy::Solve,512,Inf).solved()) return true;
-    if (source!=Hint::Captures && source!=Hint::Excursion && !guide.knight_blocks &&
-        !history.restricted() && turn==Attack &&
-        guide.size()>=(escape ? 8 : 128)) {
+        scout(initial,first,0,512,Inf).solved()) return true;
+    if (!history.restricted() && turn==Attack && guide.size()>=128) {
         Board start = initial;
         if (first==Attack) start.play(Attack,guide.line.front().move);
         seed_escapes(start,hint.subspan(first==Attack ? 1 : 0));
@@ -608,15 +595,14 @@ bool Solver::Impl::seed_line(Board b, Side turn, std::span<const Move> hint, Hin
     // A supplied medium-length line can also arrive at a sparse
     // ending. Check sibling replies as we back up the guide before
     // committing the entire search to the first unresolved suffix.
-    const bool medium = !escape && source==Hint::Supplied && guide.size()>=48;
-    const bool recorded = detailed && (run || guide.size()>=128 || medium);
+    const bool recorded = guide.size()>=48;
     int blocks = 0;
-    if (recorded && guide.size()>=128) {
+    if (guide.size()>=128) {
         for (int i=first==Attack ? 1 : 2; i+2<guide.size() && blocks<2; i+=2)
             blocks += bishop_block(guide.line,i);
     }
     const bool diagonal = blocks>=2;
-    if (diagonal && source==Hint::Supplied && !escape && first==Defend &&
+    if (diagonal && first==Defend &&
         !history.restricted() && archive.enabled &&
         number(initial.hand[Attack],Rook) && start_diagonal(initial,guide.line))
         return true;
@@ -624,10 +610,9 @@ bool Solver::Impl::seed_line(Board b, Side turn, std::span<const Move> hint, Hin
     // The near horse returns on every exchange while the far horse
     // changes position. Replaying a suffix from a different diagonal
     // tends to spend most of the search on irrelevant blocks.
-    const bool returning = source==Hint::RookReturn ||
-        (recorded && rook_trades>=3 && many(initial.pieces[Attack][Bishop]&initial.pieces[Attack][King]));
-    const bool along = source==Hint::LanceFile ||
-        (recorded && lance_pairs>=6 && horses_and_dragon(initial));
+    const bool returning = recorded && rook_trades>=3 &&
+        many(initial.pieces[Attack][Bishop]&initial.pieces[Attack][King]);
+    const bool along = recorded && lance_pairs>=6 && horses_and_dragon(initial);
     // With frequent drops of the same kind by both sides, even a small
     // change of reserves can invalidate a long series of checks.
     const bool exchange = 8*paired_drops>=guide.size();
@@ -641,40 +626,22 @@ bool Solver::Impl::seed_line(Board b, Side turn, std::span<const Move> hint, Hin
         // A shortcut near the beginning can avoid a very expensive
         // tail. Keep the suffix proofs if this single probe misses.
         if (raw_value(initial,first).solved()) return true;
-        if (early) return scout(initial,first,0,Strategy::Retry,DropProbe,Inf).solved();
+        if (early) return scout(initial,first,0,DropProbe,Inf).solved();
         bool open = count(initial.occupied)<24;
-        return scout(initial,first,0,open ? Strategy::Open : Strategy::Solve,
-                     open ? 1'220'000 : 190'000,Inf).solved();
-    };
-    if (guide.knight_blocks) return guide.repair(b,turn,guide.size(),root_probe);
-    auto suffix = [&](Strategy mode, int effort = 0, bool compare = false) {
-        assert(strategy==Strategy::Solve);
-        struct Reset {
-            Impl& e;
-            ~Reset() { e.set_strategy(Strategy::Solve); }
-        } reset{*this};
-        set_strategy(mode,effort);
-        if (compare) reply_width = 2;
-        if (along) {
-            reply_width = 3;
-            weigh_flights = true;
-        }
-        return search_root(b,turn);
+        return scout(initial,first,0,open ? 1'220'000 : 190'000,Inf).solved();
     };
     for (int i=guide.size(); i>0; --i) {
         if (recorded) {
             if (root_probe()) return true;
             if (along && turn==Defend && !raw_value(b,turn).solved()) seed_file(b,guide.line,i);
             auto v = raw_value(b,turn);
-            const auto retry = turn==Defend && !v.solved() && guide.staircase(i)
-                               ? Strategy::HorseSaw : Strategy::Retry;
             if (!v.solved()) {
                 if (horse && turn==Defend) guide.pawn_captures(b,i);
                 if (!diagonal && !returning && !along &&
                     (horse || guide.prefer_replay(initial,b,turn,i))) {
                     guide.prepare(b,turn,i,0,std::numeric_limits<std::uint64_t>::max());
                     v = search_root(b,turn);
-                } else v = scout(b,turn,0,retry,Guidance::Probe,Inf);
+                } else v = scout(b,turn,0,Guidance::Probe,Inf);
             }
             if (!v.solved()) {
                 if (root_probe()) return true;
@@ -688,48 +655,29 @@ bool Solver::Impl::seed_line(Board b, Side turn, std::span<const Move> hint, Hin
                         seed_diagonal(before,guide.line,i-2);
                     }
                     if (!raw_value(b,turn).solved()) seed_diagonal(b,guide.line,i);
-                } else if (turn==Defend && !returning && !along) guide.variations(b,i,retry);
+                } else if (turn==Defend && !returning && !along) guide.variations(b,i);
                 if (diagonal) {
                     v = raw_value(b,turn);
-                    if (!v.solved() && exchange) v = scout(b,turn,0,retry,262'144,Inf);
-                    if (!v.solved()) v = suffix(Strategy::Retry);
+                    if (!v.solved() && exchange) v = scout(b,turn,0,262'144,Inf);
+                    if (!v.solved()) v = search_root(b,turn);
                 } else if ((returning || along) && !exchange) {
-                    v = suffix(Strategy::Escape);
+                    v = search_root(b,turn);
                 } else if (exchange) {
                     v = raw_value(b,turn);
-                    if (!v.solved()) v = scout(b,turn,0,retry,262'144,Inf);
-                    if (!v.solved()) v = suffix(Strategy::Escape);
+                    if (!v.solved()) v = scout(b,turn,0,262'144,Inf);
+                    if (!v.solved()) v = search_root(b,turn);
                 } else {
-                    // After replay stalls at a moving block, compare two
-                    // unresolved replies in the ensuing drop searches.
-                    // A rook or bishop in reserve can make the extra
-                    // branch very wide, so keep those searches narrow.
-                    bool compare = retry==Strategy::Retry && turn==Defend &&
-                                   i<guide.size() && guide.line[i].move.interposes() &&
-                                   !(b.hand[Defend] & (field(Rook)|field(Bishop)));
-                    // A whole circuit can separate consecutive horse
-                    // steps. Keep the usual short probes, then favour
-                    // the staircase in the longer search.
-                    v = shuttle ? suffix(Strategy::HorseSaw) : suffix(retry,0,compare);
+                    v = search_root(b,turn);
                 }
             }
             // This refutes a continuation, never the initial diagram.
             if (v.nomate()) {
-                if (source==Hint::Supplied && guide.alternate_capture(i-(turn==Attack)))
+                if (guide.alternate_capture(i-(turn==Attack)))
                     return guide.repair(b,turn,i,root_probe);
                 return false;
             }
-        } else if (source==Hint::Relay) {
-            // A sacrificial check often gives the king a choice of
-            // flights. Try to refute it before following the pattern.
-            if (!raw_value(b,turn).solved()) suffix(Strategy::Escape,LongEscape);
-        } else if (source==Hint::Exhaustion || source==Hint::Excursion) {
-            // A change of material can break the pattern. Search for
-            // new continuations in the actual position.
-            if (!raw_value(b,turn).solved())
-                suffix(source==Hint::Exhaustion ? Strategy::Open : Strategy::Retry);
         } else {
-            if (!escape) guide.prepare(b,turn,i,0,std::numeric_limits<std::uint64_t>::max());
+            guide.prepare(b,turn,i,0,std::numeric_limits<std::uint64_t>::max());
             search_root(b,turn);
         }
         turn = other(turn);

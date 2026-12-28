@@ -18,13 +18,23 @@ Key zobrist[32][81];
 std::uint8_t group[16];
 
 namespace {
-// A line needs one entry per subset of its interior squares, excluding
-// the origin. The four directions over all 81 origins use 16384 entries.
+// One attack mask per subset of the interior squares on each ray.
+#ifdef __BMI2__
 alignas(64) Bits rays[16384];
+#else
+// On each rank keep the origin among the seven contiguous interior
+// bits. For each interior origin this adds 64 redundant entries.
+alignas(64) Bits rays[16384 + 9*7*64];
+#endif
 struct Line {
     Bits mask;
+#ifdef __BMI2__
     std::uint64_t folded;
     Bits* lookup;
+#else
+    std::uint64_t multiplier;
+    unsigned offset, shift;
+#endif
 
     static Bits walk(int s, int xstep, int ystep, Bits occ) {
         Bits v = 0;
@@ -41,11 +51,8 @@ struct Line {
 #ifdef __BMI2__
         return _pext_u64(std::uint64_t(occ) | std::uint64_t(occ >> 64), folded);
 #else
-        unsigned value = 0, flag = 1;
-        for (Bits b = mask; b; b &= b-1, flag <<= 1) {
-            if (b & -b & occ) value |= flag;
-        }
-        return value;
+        auto bits = std::uint64_t(occ) | std::uint64_t(occ >> 64);
+        return unsigned((std::rotr(bits,9)*multiplier) >> shift);
 #endif
     }
     void init(int s, int x, int y, unsigned& next) {
@@ -56,18 +63,50 @@ struct Line {
                 if (walk(t, d*x,d*y,0)) mask |= bit(t);
             }
         }
+#ifdef __BMI2__
         folded = std::uint64_t(mask) | std::uint64_t(mask >> 64);
         assert(count(mask) <= 7 && std::popcount(folded) == count(mask));
         lookup = rays + next;
+#else
+        if (!y && file(s)>0 && file(s)<8) mask |= bit(s);
+        // File and diagonal interiors lie in ranks 2..8. Rotate the
+        // folded mask so their bit positions increase by 8, 9 or 10
+        // (twice that across the omitted origin).
+        auto bits = std::rotr(std::uint64_t(mask) | std::uint64_t(mask >> 64),9);
+        assert(count(mask)<=7 && std::popcount(bits)==count(mask));
+        shift = 64-std::max(1,count(mask));
+        if (!y) multiplier = std::uint64_t(1) << (shift-std::countr_zero(bits));
+        else {
+            // Align each bit to a different high bit of the product.
+            // The stride exceeds the field width, so all cross terms
+            // fall at distinct lower positions or overflow the word.
+            unsigned i = shift;
+            multiplier = 0;
+            for (; bits; bits&=bits-1)
+                multiplier |= std::uint64_t(1) << (i++-std::countr_zero(bits));
+        }
+        offset = next;
+        Bits* lookup = rays+offset;
+#endif
         next += 1u << count(mask);
         assert(next <= std::size(rays));
+        bool used[128]{};
         Bits subset = 0;
         do {
-            lookup[index(subset)] = walk(s,x,y,subset) | walk(s,-x,-y,subset);
+            unsigned j = index(subset);
+            if (j>=(1u<<count(mask)) || used[j]) throw std::logic_error("non-unique ray index");
+            used[j] = true;
+            lookup[j] = walk(s,x,y,subset) | walk(s,-x,-y,subset);
             subset = (subset-mask) & mask;
         } while (subset);
     }
-    Bits attacks(Bits occ) const { return lookup[index(occ)]; }
+    Bits attacks(Bits occ) const {
+#ifdef __BMI2__
+        return lookup[index(occ)];
+#else
+        return rays[offset+index(occ)];
+#endif
+    }
 };
 
 Line lines[81][4];
@@ -96,8 +135,8 @@ void setup() {
         lines[s][1].init(s,0,1,next);
         lines[s][2].init(s,1,1,next);
         lines[s][3].init(s,1,-1,next);
-        ortho[s] = lines[s][0].lookup[0] | lines[s][1].lookup[0];
-        diag[s] = lines[s][2].lookup[0] | lines[s][3].lookup[0];
+        ortho[s] = lines[s][0].attacks(0) | lines[s][1].attacks(0);
+        diag[s] = lines[s][2].attacks(0) | lines[s][3].attacks(0);
         for (int t = 0; t < 81; ++t) {
             if (s == t) continue;
             int x = file(t) - file(s), y = rank(t) - rank(s);
@@ -339,17 +378,14 @@ bool Board::can_block_by_drop(int to) const {
 }
 
 template<bool Any>
-bool Board::nonking_evasions(MoveList* list, Hand reserve, bool interpose) const {
+bool Board::nonking_evasions(MoveList* list, Hand reserve, bool interpose, bool near_first) const {
     const int k = king[Defend];
-    Bits dest;
     Bits ch = attackers(k,Attack);
     assert(ch);
     if (many(ch)) return false;
     int checker = first(ch);
     Bits block = interpose ? between[k][checker] : 0;
-    dest = block | ch;
-    while (dest) {
-        int t = pop(dest);
+    auto board_moves = [&](int t) {
         Bits sources = attackers(t,Defend) & ~square_bits[k];
         while (sources) {
             int s = pop(sources), p = at(s);
@@ -359,19 +395,36 @@ bool Board::nonking_evasions(MoveList* list, Hand reserve, bool interpose) const
                 list->add(Move(s,t,p,at(t),true));
             if (valid[piece(Defend,p)] & square_bits[t]) list->add(Move(s,t,p,at(t)));
         }
+        return false;
+    };
+    auto drop_at = [&](int p, int t) {
+        if (p == Pawn && (!can_drop(Defend,p,t) ||
+            (king[Attack] != None && t+9 == king[Attack] && pawn_mate(Defend,t))))
+            return false;
+        if constexpr (Any) return true;
+        list->add(Move::drop(p,t));
+        return false;
+    };
+    if constexpr (!Any) {
+        if (near_first && block) {
+            board_moves(checker);
+            const int step = (checker-k)/distance(k,checker);
+            for (int t = k+step; t != checker; t += step) {
+                board_moves(t);
+                for (int p=Pawn; p<=Rook; ++p)
+                    if ((reserve & field(p)) && (valid[piece(Defend,p)] & square_bits[t]))
+                        drop_at(p,t);
+            }
+            return false;
+        }
     }
+    Bits dest = block | ch;
+    while (dest) if (board_moves(pop(dest))) return true;
     if (block && reserve) {
         for (int p = Pawn; p <= Rook; ++p) {
             if (!(reserve & field(p))) continue;
             Bits drop = block & valid[piece(Defend,p)];
-            while (drop) {
-                int t = pop(drop);
-                if (p == Pawn && (!can_drop(Defend,p,t) ||
-                    (king[Attack] != None && t+9 == king[Attack] && pawn_mate(Defend,t))))
-                    continue;
-                if constexpr (Any) return true;
-                list->add(Move::drop(p,t));
-            }
+            while (drop) if (drop_at(p,pop(drop))) return true;
         }
     }
     return false;
@@ -385,7 +438,7 @@ bool Board::has_evasion(bool allow_drops, bool allow_interpositions) const {
     return nonking_evasions<true>(nullptr,allow_drops ? hand[Defend] : 0,allow_interpositions);
 }
 
-Bits Board::evasions(MoveList& list) const {
+Bits Board::evasions(MoveList& list, bool near_first) const {
     const int k = king[Defend];
     const Bits controlled = control(*this,occupied ^ square_bits[k]);
     Bits dest = step[King][k] & ~side[Defend] & ~controlled;
@@ -393,7 +446,7 @@ Bits Board::evasions(MoveList& list) const {
         int t = pop(dest);
         list.add(Move(k,t,King,at(t)));
     }
-    nonking_evasions<false>(&list,hand[Defend]);
+    nonking_evasions<false>(&list,hand[Defend],true,near_first);
     return controlled;
 }
 
@@ -523,16 +576,244 @@ bool cannot_cover(int k, Bits guard, Bits defenders, Hand hand, Bits rooks, Bits
     return !(dest & ~attackers & guard);
 }
 
+// Guards of the current attackers if every ray is clear. In a sparse
+// position this is cheaper than building the full set of occupied rays.
+Bits transparent(const Board& b) {
+    Bits guard = 0;
+    for (Bits v=b.side[Attack]; v;) {
+        int t = pop(v);
+        guard |= range[b.cell[t]][t];
+    }
+    return guard;
+}
+
+// In a sparse position it is often cheaper to start from each man's
+// full range and cut off just the rays with blockers. A short-range
+// move never reaches past a blocker on the same ray.
+Bits sparse_control(const Board& b, Bits occupied) {
+    if (!occupied) return transparent(b);
+    struct Rays {
+        Bits beyond[81][81]{};
+        Rays() {
+            for (int from=0; from<81; ++from)
+                for (Bits v=ortho[from]|diag[from]; v;) {
+                    int to = pop(v);
+                    for (Bits line=between[from][to]; line;)
+                        beyond[from][pop(line)] |= square_bits[to];
+                }
+        }
+    };
+    static const Rays rays;
+    Bits guards = 0;
+    for (Bits v=b.side[Attack]; v;) {
+        int from = pop(v);
+        Bits moves = range[b.cell[from]][from];
+        for (Bits block=moves&occupied; block;)
+            moves &= ~rays.beyond[from][pop(block)];
+        guards |= moves;
+    }
+    return guards;
+}
+
+// A five-ply refutation can use two ordinary king moves. Enumerate the
+// possible shapes of the second check within two squares of the king.
+// Sliding checks from the same direction far away have the same effect.
+// Ignore blockers, pins, promotion zones and the support of the final
+// checker. This gives the attacker *more* options on an infinite board.
+struct CheckShapes {
+    using Mask = std::uint64_t;
+    Mask shape[16][81]{};
+    Mask replies[16][8][256]{}; // major pieces, king step, uncovered neighbours
+    static constexpr int Minor = 16;
+    static constexpr int MajorB = 1, MajorR = 2, CanHorse = 4, CanDragon = 8;
+    static int majors(const Board& b) {
+        int r = 0;
+        if ((b.hand[Attack]&field(Bishop)) || b.pieces[Defend][Bishop]) r |= MajorB;
+        if ((b.hand[Attack]&field(Rook)) || b.pieces[Defend][Rook]) r |= MajorR;
+        if (b.pieces[Attack][Bishop]) r |= MajorB|CanHorse;
+        if (b.pieces[Attack][Rook]) r |= MajorR|CanDragon;
+        return r;
+    }
+    Mask check(int k, Move m) const {
+        int t = m.to();
+        int i = 40 + 9*std::clamp(rank(t)-rank(k),-4,4) + std::clamp(file(t)-file(k),-4,4);
+        return shape[m.after()][i];
+    }
+    static constexpr int on_board(int p) {
+        return p==Bishop ? MajorB|CanHorse : p==Rook ? MajorR|CanDragon : 0;
+    }
+
+    // Direct checks from an existing man or a drop. Ignore blockers
+    // and occupied destinations but respect the promotion zone.
+    Mask move[81][16][81]{}, drop[81][8]{};
+    void direct_checks() {
+        for (int k=0; k<81; ++k) {
+            for (int p : {Pawn,Lance,Knight,Silver,Gold,Bishop,Rook,Horse,Dragon}) {
+                Bits checks = range[piece(Defend,p)][k];
+                if (p<King) {
+                    for (Bits v=checks&valid[p]; v;)
+                        drop[k][p] |= check(k,Move::drop(p,pop(v)));
+                }
+                for (int f=0; f<81; ++f) {
+                    auto& mask = move[k][p][f];
+                    Bits reach = range[p][f];
+                    for (Bits v=reach&checks&valid[p]; v;)
+                        mask |= check(k,Move(f,pop(v),p,0));
+                    if (promotable(p)) {
+                        Bits dest = reach & range[piece(Defend,p+8)][k];
+                        if (rank(f)>=3) dest &= zone[Attack];
+                        while (dest) mask |= check(k,Move(f,pop(dest),p,0,true));
+                    }
+                }
+            }
+        }
+    }
+    Mask from(int k, int p, int f) const {
+        return move[k][group[p]==Gold ? Gold : p][f];
+    }
+    Mask drops(int k, Hand h) const {
+        Mask mask = 0;
+        for (int p=Pawn; p<=Rook; ++p)
+            if (h&field(p)) mask |= drop[k][p];
+        return mask;
+    }
+    bool feasible(const Board& b, int k, Bits men, Hand hand, Mask shapes) const {
+        if (!shapes) return false;
+        if (shapes & drops(k,hand)) return true;
+        for (Bits v=men & ~square_bits[k]; v;) {
+            int f = pop(v);
+            if (shapes & from(k,b.at(f),f)) return true;
+        }
+        return false;
+    }
+
+    CheckShapes() {
+        constexpr int centre = 40;
+        Bits region = 0;
+        for (int y=2; y<=6; ++y)
+            for (int x=2; x<=6; ++x) region |= bit(square(x,y));
+        // The centre is far enough from all four edges to represent
+        // every reach into the five-by-five region, including a horse
+        // or dragon one square outside it.
+        struct Shape { Bits guard; int contact; };
+        Shape shapes[64];
+        int size = 0;
+        int finish[256]{};
+        for (int p : {Pawn,Lance,Knight,Silver,Gold,Bishop,Rook,Horse,Dragon}) {
+            int available = p==Bishop ? MajorB : p==Rook ? MajorR :
+                            p==Horse ? CanHorse : p==Dragon ? CanDragon : Minor;
+            for (Bits v=range[piece(Defend,p)][centre]; v;) {
+                int t = pop(v);
+                Bits guard = region & range[p][t];
+                unsigned cover = neighbour_mask(guard & step[King][centre],centre);
+                for (unsigned f=cover;; f=(f-1)&cover) {
+                    finish[f] |= available;
+                    if (!f) break;
+                }
+                int contact = (step[King][centre] & bit(t)) ? t : None;
+                int i = 0;
+                while (i<size && (shapes[i].guard!=guard || shapes[i].contact!=contact)) ++i;
+                if (i==size) {
+                    if (size==64) throw std::logic_error("unexpected check shape");
+                    shapes[size++] = {guard,contact};
+                }
+                shape[p][t] = Mask(1)<<i;
+            }
+        }
+        for (int p=Tokin; p<=ProSilver; ++p) {
+            std::copy_n(shape[Gold],81,shape[p]);
+        }
+        direct_checks();
+        Bits flights = step[King][centre];
+        for (int dir=0; dir<8; ++dir) {
+            int q = pop(flights);
+            for (int i=0; i<size; ++i) {
+                auto [guard,contact] = shapes[i];
+                unsigned cover = neighbour_mask(guard & step[King][q],q);
+                for (unsigned f=0; f<256; ++f) {
+                    // The check can cover the flight itself. If the king
+                    // takes the checker, or that man moves again, none of
+                    // its old guards is required to remain available.
+                    int need = finish[q==contact ? f : f & ~cover];
+                    for (int r=0; r<16; ++r)
+                        if ((guard & bit(q)) || (finish[f] & (r|Minor|(r<<2))) || (need & (r|Minor)))
+                            replies[r][dir][f] |= Mask(1)<<i;
+                }
+            }
+        }
+    }
+    // Only direct checks are possible when no transparent ray attacks k.
+    // Each safe step of the king has to be covered now or on the last move.
+    Mask possible(int k, Bits open, int majors, Mask candidates) const {
+        Bits flights = step[King][k] & open;
+        unsigned mask = neighbour_mask(flights,k);
+        while (mask) {
+            int q = pop(flights), dir = std::countr_zero(mask);
+            mask &= mask-1;
+            candidates &= replies[majors][dir][neighbour_mask(open & step[King][q],q)];
+            if (!candidates) break;
+        }
+        return candidates;
+    }
+    static const CheckShapes& get() {
+        static const CheckShapes table;
+        return table;
+    }
+};
+
+// If a king flight lies outside the full range of every attacker,
+// the next check must be direct. Try to rule out every such check
+// using the remaining board men and the actual hand after the move.
+struct FiveFlights {
+    const Board& b;
+    const CheckShapes& t = CheckShapes::get();
+    int majors;
+    Bits open;
+    explicit FiveFlights(const Board& b) : b(b), majors(t.majors(b)) {
+        open = All & ~transparent(b) & ~(b.side[Defend]^square_bits[b.king[Defend]]);
+    }
+    bool refutes(Move m) const {
+        int k = b.king[Defend], to = m.to(), p = m.after();
+        Bits here = square_bits[to];
+        Bits men = b.side[Attack], before = open;
+        if (!m.is_drop()) {
+            men ^= square_bits[m.from()];
+            before = All & ~(b.side[Defend]^square_bits[k]);
+            if (m.capture) before |= here;
+            for (Bits v=men; v;) {
+                int f = pop(v);
+                before &= ~range[b.cell[f]][f];
+            }
+        }
+        Bits flights = before & step[King][k];
+        if (!flights) return false;
+        Hand hand = b.hand_after(Attack,m);
+        constexpr auto all = ~CheckShapes::Mask(0);
+        if (flights & here) {
+            auto shapes = t.possible(to,before,majors,all);
+            if (!t.feasible(b,to,men,hand,shapes)) return true;
+        }
+        Bits after = before & ~range[p][to];
+        int r = majors | t.on_board(raw(p));
+        for (Bits v=flights&after&~here; v;) {
+            int q = pop(v);
+            auto shapes = t.possible(q,after,r,all);
+            if (!(shapes & t.from(q,p,to)) && !t.feasible(b,q,men,hand,shapes)) return true;
+        }
+        return false;
+    }
+};
+
 // Share the optimistic attack map across all non-capturing checks.
 // For each legal king flight, include the new man at full range unless
 // the king is taking it. Leaving guards by captured men in the map only
 // makes the test more conservative.
 struct FlightTest {
     Bits defenders, guard, flights;
-    explicit FlightTest(const Board& b) {
+    explicit FlightTest(const Board& b, bool sparse = false) {
         int k = b.king[Defend];
         defenders = b.side[Defend] ^ square_bits[k];
-        guard = control(b,defenders);
+        guard = sparse ? sparse_control(b,defenders) : control(b,defenders);
         flights = step[King][k] & ~defenders & ~guard;
     }
     bool refutes(const Board& b, Move m) const {
@@ -576,6 +857,77 @@ bool no_last_check(Board& b, bool surplus) {
     return true;
 }
 
+
+// For a direct last check the moved man must cover every outstanding
+// flight. Precompute possible landing squares, indexed by that set of
+// flights. A promoted minor uses the gold mask.
+struct FinalChecks {
+    struct Destinations {
+        Bits to[9]{};
+        static int index(int p) { return (p>=Horse ? p-6 : group[p])-1; }
+        Bits& operator[](int p) { return to[index(p)]; }
+        Bits operator[](int p) const { return to[index(p)]; }
+    } options[81][256];
+
+    FinalChecks() {
+        for (int k=0; k<81; ++k)
+            for (int p : {Pawn,Lance,Knight,Silver,Gold,Bishop,Rook,Horse,Dragon})
+                for (Bits v=range[piece(Defend,p)][k]; v;) {
+                    int t = pop(v);
+                    auto cover = neighbour_mask(range[p][t]&step[King][k],k);
+                    for (auto f=cover;; f=(f-1)&cover) {
+                        options[k][f][p] |= square_bits[t];
+                        if (!f) break;
+                    }
+                }
+    }
+};
+
+// A direct check can be restricted to destinations covering all
+// outstanding flights. With two kings, a pinned move or a failure
+// to answer a countercheck must not count as a mate.
+bool no_direct_mate(Board& b, bool surplus) {
+    int k = b.king[Defend];
+    Bits defenders = b.side[Defend] ^ square_bits[k];
+    Bits guard = sparse_control(b,defenders);
+    if (guard & square_bits[k]) return no_last_check(b,surplus); // possible discovery
+    static const FinalChecks table;
+    auto& dst = table.options[k][neighbour_mask(step[King][k]&~defenders&~guard,k)];
+    Hand h = b.hand[Attack];
+    auto mates = [&](Move m) {
+        b.play(Attack,m);
+        bool holds = !b.has_evasion(false,false) && !b.checkers(Attack);
+        b.undo(Attack,m);
+        return holds;
+    };
+    // A mating pawn drop is illegal. Other contact drops need support.
+    Bits empty = ~b.occupied & (~step[King][k] | guard);
+    for (int p=Rook; p>=Lance; --p) {
+        if (!(h&field(p)) || (surplus && h==unit(p))) continue;
+        for (Bits v=dst[p]&empty&valid[p]; v;) {
+            int t = pop(v);
+            if (!(between[k][t]&b.occupied) && mates(Move::drop(p,t))) return false;
+        }
+    }
+    Bits free = surplus && !h ? b.side[Defend] : ~b.side[Attack];
+    for (Bits v=b.side[Attack]; v;) {
+        int from = pop(v), p = b.at(from);
+        // A king can only give a discovered check. Those positions
+        // went to the general test above.
+        if (p==King) continue;
+        Bits normal = dst[p]&valid[p];
+        Bits prom = promotable(p) ? dst[p+8] & (rank(from)<3 ? All : zone[Attack]) : 0;
+        for (Bits targets=range[p][from]&free&(normal|prom); targets;) {
+            int t = pop(targets);
+            if ((between[from][t]&b.occupied) ||
+                (between[t][k]&(b.occupied^square_bits[from]))) continue;
+            if ((prom&square_bits[t]) && mates(Move(from,t,p,b.at(t),true))) return false;
+            if ((normal&square_bits[t]) && mates(Move(from,t,p,b.at(t)))) return false;
+        }
+    }
+    return true;
+}
+
 // Prefer a capture, then the flight with the most unguarded neighbours.
 // The estimate orders candidates. Every retained move is checked on the
 // actual board, with the captured man removed.
@@ -597,10 +949,11 @@ Move pick_flight(const Board& b, Bits& flights, Bits controlled) {
 
 // Try two king moves and the board captures of the checker. All moves
 // here spend a ply and have no discount for a subsequent capture.
-template<class Test>
+template<bool Sparse = false, class Test>
 Move resisting_reply(Board& b, Test resists) {
     const int k = b.king[Defend];
-    Bits controlled = control(b,b.occupied ^ bit(k));
+    Bits occ = b.occupied ^ square_bits[k];
+    Bits controlled = Sparse ? sparse_control(b,occ) : control(b,occ);
     Bits flights = step[King][k] & ~b.side[Defend] & ~controlled;
     auto test = [&](Move d) {
         b.play(Defend,d);
@@ -625,9 +978,13 @@ Move resisting_reply(Board& b, Test resists) {
     return {};
 }
 
+template<bool Sparse = false>
 bool refuted_check(Board& b, Move x, bool surplus) {
     b.play(Attack,x);
-    bool safe = bool(resisting_reply(b,[&] { return no_last_check(b,surplus); }));
+    bool safe = bool(resisting_reply<Sparse>(b,[&] {
+        return Sparse || count(b.side[Attack])<=8 ? no_direct_mate(b,surplus)
+                                                  : no_last_check(b,surplus);
+    }));
     b.undo(Attack,x);
     return safe;
 }
@@ -640,7 +997,34 @@ void Board::filter_three_checks(MoveList& checks, bool surplus) {
         - checks.begin());
 }
 
-Move Board::four_ply_reply(bool surplus) {
+void Board::filter_five_checks(MoveList& checks) const {
+    FiveFlights test(*this);
+    checks.size = int(std::remove_if(checks.begin(),checks.end(),
+        [&](Move m) { return test.refutes(m); }) - checks.begin());
+}
+
+Move Board::four_ply_reply(bool surplus, bool sparse) {
+    if (sparse || count(side[Attack])<=8) return resisting_reply<true>(*this,[&] {
+        FlightTest fast(*this,true);
+        const int k = king[Defend];
+        const auto& shapes = CheckShapes::get();
+        Bits guards = fast.defenders ? transparent(*this) : fast.guard;
+        constexpr auto all = ~CheckShapes::Mask(0);
+        auto possible = all;
+        // If a pre-existing ray reaches the king, the next check may
+        // be discovered. Never require a direct checking shape then.
+        if (!(guards & square_bits[k])) {
+            possible = shapes.possible(k,All & ~guards & ~fast.defenders,shapes.majors(*this),all);
+            if (!shapes.feasible(*this,k,side[Attack],hand[Attack],possible)) return true;
+        }
+        MoveList checks;
+        generate(Attack,checks);
+        for (Move m : checks) {
+            if (possible!=all && !(possible & shapes.check(k,m))) continue;
+            if (!fast.refutes(*this,m) && !refuted_check<true>(*this,m,surplus)) return false;
+        }
+        return true;
+    });
     return resisting_reply(*this,[&] {
         MoveList checks;
         generate(Attack,checks);

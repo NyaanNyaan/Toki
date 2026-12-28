@@ -27,6 +27,7 @@ bool Solver::Impl::discount_extension(Board b, std::span<const Move> line, int b
         std::vector<Move> longer;
         bool clean = false;
         for (Move d : moves) {
+            auto active = budget.trial(b,d);
             if ((!verified || d!=main) && futile(b,d,value)) continue;
             Board next = b;
             next.play(Defend,d);

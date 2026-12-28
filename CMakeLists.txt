@@ -15,9 +15,8 @@ add_executable(toki
     src/usi.cpp src/solve.cpp src/shortcuts.cpp src/history.cpp src/board.cpp src/board_block.cpp
     src/dfpn.cpp src/proof.cpp src/analysis.cpp src/verify.cpp src/retraces.cpp
     src/detour.cpp src/pawn_return.cpp src/line_bounds.cpp src/escape_set.cpp
-    src/resistance_set.cpp src/split.cpp src/opening.cpp src/seed.cpp
-    src/cycles.cpp src/lance.cpp src/lance_file.cpp src/diagonal.cpp
-    src/parallel_rays.cpp src/rook_return.cpp src/gold_relay.cpp src/horse.cpp src/shuttle.cpp)
+    src/resistance_set.cpp src/split.cpp src/seed.cpp
+    src/lance_file.cpp src/diagonal.cpp)
 target_compile_features(toki PRIVATE cxx_std_20)
 target_link_libraries(toki PRIVATE Threads::Threads)
 target_compile_options(toki PRIVATE -Wall -Wextra)

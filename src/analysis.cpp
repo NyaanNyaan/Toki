@@ -1,3 +1,4 @@
+#include "proof_numbers.hpp"
 #include "route.hpp"
 
 namespace tsume {
@@ -221,7 +222,7 @@ bool Solver::Impl::requires_return(Board b, StateKey target, Value proof, int li
     bool unreliable = budget.stats.return_tests-budget.origin.tests >
                       3 + 4*(budget.stats.return_cuts-budget.origin.cuts);
     int effort = long_line || early || (!traced_return && (captured || unreliable)) ? 50000 : 24000000;
-    bool required = scout(b,Defend,ply,Strategy::Escape,effort,Inf).nomate();
+    bool required = scout(b,Defend,ply,effort,Inf).nomate();
     budget.stats.return_cuts += required;
     return required;
 }
@@ -269,6 +270,72 @@ std::optional<Value> Solver::Impl::try_window(Board b, int limit, int ply, PN p,
     }
     try_nodes(allowance,[&] { result = bounded<S>(b,limit,ply,p,d,0,parent); });
     return result;
+}
+
+namespace {
+// A capture often returns to a bare king with a smaller attacking hand.
+// Near the last rank there is less space for a lance or knight check.
+int flight_priority(Move m, Bits open) {
+    if (m.before!=King) return m.capture ? 150 : 0;
+    int t = m.to();
+    return 3*count(table::step[King][t]&open) + 3*std::min(file(t),8-file(t)) +
+           4*rank(t) + 15*(rank(t)==8) + (m.capture ? 10*(6+m.capture) : 0);
+}
+
+}  // namespace
+
+// Try a few ordinary defences without creating a full window for
+// every check. The defender must exhibit an escape against ALL of
+// them. A failure of this test leaves the normal search unchanged.
+Value Solver::Impl::six_ply(Board& b, int limit, int ply, const MoveList& replies, Bits open) {
+    const bool lone_king = b.king[Attack]==None;
+    struct Candidate { int priority; Move move; };
+    Candidate choices[4]{};
+    int n = 0;
+    for (Move d : replies) {
+        if (d.before!=King && !d.capture) continue;
+        int priority = flight_priority(d,open);
+        if (n==4 && priority<=choices[3].priority) continue;
+        int i = std::min(n,3);
+        while (i && priority>choices[i-1].priority) {
+            choices[i] = choices[i-1];
+            --i;
+        }
+        choices[i] = {priority,d};
+        if (n<4) ++n;
+    }
+    auto& checks = frame(ply+1).moves();
+    for (int i=0; i<n; ++i) {
+        Move d = choices[i].move;
+        Key k = position_key(b.key_after(Defend,d),Attack);
+        Hand h = b.hand[Attack];
+        const auto& saved = bounds.get(k,h);
+        if (saved.matches(k,h)) {
+            if (saved.low>limit-2) return above(limit+1,d.code);
+            if (saved.high<=limit-2) continue;
+        }
+        auto start = budget.stats.nodes;
+        b.play(Defend,d);
+        budget.visit(ply+1,&b);
+        ++budget.stats.bounded;
+        b.generate(Attack,checks);
+        if (lone_king) b.filter_five_checks(checks);
+        bool holds = true;
+        for (Move m : checks) {
+            b.play(Attack,m);
+            budget.visit(ply+2,&b);
+            ++budget.stats.bounded;
+            auto escape = b.four_ply_reply(limit==11,lone_king);
+            b.undo(Attack,m);
+            if (!escape) { holds = false; break; }
+        }
+        b.undo(Defend,d);
+        if (holds) {
+            store_limit(k,h,limit-2,above(limit-1),budget.stats.nodes-start);
+            return above(limit+1,d.code);
+        }
+    }
+    return Value::estimate(1,1,b.hand[Attack]);
 }
 
 int Solver::Impl::WideOrder::bonus(Board& b, Side side, Move m, int limit, bool regular) const {
@@ -415,7 +482,7 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
         // A rich attacking hand makes even medium-length windows wide.
         // Try to find an outright escape sooner in a joint disproof,
         // unless an early strategy switch already reordered the blocks.
-        bool wide = joint && !budget.stats.early_retry && limit<score(96) && nonpawn_count(h)>=3;
+        bool wide = joint && limit<score(96) && nonpawn_count(h)>=3;
         retry = ((ply-base)&1) && ply<=base+127 && thp>=4 && thd>=8 &&
                 (budget.stats.bounded-budget.origin.bounded)*(wide ? 16 : 8)>=start-budget.origin.nodes;
     }
@@ -496,8 +563,22 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
             int horizon = !attacking && !base && ply==1 ? limit/2 : 0;
             int effort = candidate ? probe_nodes : escape_effort(horizon,h);
             int retry_effort = long_line ? 14000 : near_root ? 200000 : 30000;
-            auto proof = deep || retry ? scout(b,S,ply,Strategy::Escape,deep ? effort : retry_effort,Inf,horizon)
-                                       : scout(b,S,ply,Strategy::Window,50000,1024);
+            const bool independent = refinement.plies && !joint && !history.restricted() &&
+                                     !history.watch && !wide_window;
+            // A hard check a few plies below the alternative can be
+            // easier to refute once for all lengths. Share the extra
+            // effort across the guide, never once per descendant.
+            const int distance = ply-base;
+            const bool extra = retry && independent && refinement.plies>64 &&
+                               !replaying && !trying_window && refinement.extra_nodes>0 &&
+                               distance>=3 && distance<=9 && (distance&1) && limit<=score(80) &&
+                               !nonpawn_count(h) && std::min(thp,thd)>=8 && std::min(u.pn,u.dn)>=4;
+            if (extra) retry_effort = refinement.extra_nodes;
+            const auto before = budget.stats.nodes;
+            auto proof = deep || retry ? scout(b,S,ply,deep ? effort : retry_effort,
+                                               Inf,horizon)
+                                       : scout(b,S,ply,50000,1024);
+            if (extra) refinement.extra_nodes -= int(budget.stats.nodes-before);
             if (candidate) probe_nodes = std::max(0,probe_nodes-int(budget.stats.nodes-start));
             if (proof.nomate()) return above(Infinity,proof.best);
             if (proof.mate() && score(proof.len,proof.hand!=h) <= limit)
@@ -533,14 +614,17 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
         loss.lo = loss.hi = std::uint16_t(earlier);
         return loss;
     }
-    // Test an ordinary flight or capture on the board before allocating
-    // child frames. This also helps short standalone windows on crowded
-    // boards. Keep the general search for a supplied line and its
-    // dependencies, where a prior position may change the available moves.
-    const bool short_test = limit>=5 && limit<=8 && !joint && !history.restricted() &&
-                            b.king[Attack]==None &&
-                            (wide_window || (!supplied_length && !long_line &&
-                                             !history.watch && !checking_retraces));
+    // A king flight or capture cannot be discounted as a block. The
+    // three- and four-ply tests also handle counterchecks. Only the
+    // two-flight filter assumes a lone king. Avoid excluded moves and
+    // any window that needs to track or reconsider the supplied line.
+    const bool simple = !joint && !history.restricted() && retraced.empty() &&
+                        !history.watch && !checking_retraces;
+    const bool short_test = limit>=5 && limit<=8 && simple &&
+                            (wide_window || (!supplied_length && !long_line));
+    const bool sparse = limit>=9 && limit<=12 && simple && !wide_window &&
+                        !supplied_length && !long_line &&
+                        count(b.occupied)<=16 && count(b.side[Attack])<=8;
     if (!attacking && short_test && limit>=7) {
         if (Move d = b.four_ply_reply(limit==7)) {
             auto loss = above(limit+1,d.code);
@@ -550,11 +634,24 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
     }
     Frame& f = frame(ply);
     auto& moves = f.moves();
-    window_moves(b,S,moves,ply);
+    if (!attacking && sparse && limit>=11 && ply+2<MaxPly) {
+        moves.size = 0;
+        Bits open = ~(b.evasions(moves) | b.side[Defend]);
+        Value v = six_ply(b,limit,ply,moves,open);
+        if (v.nomate()) {
+            store_limit(key,h,limit,v,budget.stats.nodes-start);
+            return v;
+        }
+    } else window_moves(b,S,moves,ply);
     bool short_cut = false;
     if (attacking && short_test && limit<=6) {
         int before = moves.size;
         b.filter_three_checks(moves,limit==5);
+        short_cut = moves.size<before;
+    }
+    if (attacking && sparse && b.king[Attack]==None && limit<=10) {
+        int before = moves.size;
+        b.filter_five_checks(moves);
         short_cut = moves.size<before;
     }
     const int n = moves.size;
@@ -614,16 +711,6 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
             }
         }
         if (rules != Rules::Legal) regular = order_blocks(moves,b);
-        // In the relaxed game the order of the blocks is immaterial.
-        // After retrying an exchange-heavy proof, challenge its shallow
-        // windows with blocks that allow fewer captures first.
-        if (joint && budget.stats.early_retry && ply<=base+1 && limit>=score(16) &&
-            n>regular+1 && nonpawn_count(h)>=3) {
-            auto weight = [&](Move m) { return count(b.attackers(m.to(),Attack,b.occupied)); };
-            std::stable_sort(moves.begin()+regular,moves.end(),[&](Move a,Move c) {
-                return weight(a)<weight(c);
-            });
-        }
         if (joint && joint->full<=score(96) && !base && ply<=7 &&
             limit>=score(18) && limit<=score(86))
             first_block = distant_pawn(b,moves,regular);
@@ -673,7 +760,7 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
             Board after = b;
             after.play(Defend,item.move);
             auto v = raw_value(after,Attack);
-            if (!v.solved()) v = scout(after,Attack,ply+1,Strategy::Window,5000,Inf);
+            if (!v.solved()) v = scout(after,Attack,ply+1,5000,Inf);
             if (v.mate() && score(v.len,v.hand!=h)<=limit-2)
                 item.val = below(score(v.len,v.hand!=h),v.best);
             if (v.nomate()) { r = above(Infinity,item.move.code); goto done; }
@@ -763,12 +850,16 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
                         }
                     }
                     Move drop = item.move;
-                    // A nearer block may be the longest effective defence
-                    // in the supplied line. Its real score is only a hint:
-                    // exclude the current square and check the earlier
-                    // defences again, including their futility tests.
-                    if (!ply && ((defence_at>=0 && supplied_length) || comparing_blocks) && i>regular &&
-                        base_low<limit && witness==limit && tried_neutral!=drop.to()) {
+                    // An exact score for a nearer drop can survive in
+                    // the table even outside a comparison of two lines.
+                    // It is only a hint. Recheck all the earlier replies
+                    // for effectiveness, excluding the current square.
+                    if (!ply && i>regular && base_low<limit && witness==limit &&
+                        tried_neutral!=drop.to() &&
+                        ((defence_at>=0 && supplied_length) || comparing_blocks ||
+                         (limit>=score(20) && ((!long_line && !direct_window) || limit<=score(120)) &&
+                          !joint && !wide_window && !history.restricted() &&
+                          !history.watch && retraced.empty()))) {
                         tried_neutral = drop.to();
                         for (int j=regular; j<i; ++j) {
                             Move m = items[j].move;
@@ -792,7 +883,7 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
                     bool continuation = !ply && (history.verified || placement) && history.end<0 &&
                                         !joint && !long_line;
                     if (rules!=Rules::Legal && p && ply==base && (ply>0 || continuation) && limit>=64 &&
-                        base_low<limit && tried_neutral!=drop.to()) {
+                        regular && witness==limit && base_low<limit && tried_neutral!=drop.to()) {
                         tried_neutral = drop.to();
                         if (neutral(b,drop,limit,ply)) {
                             for (int j=0; j<regular; ++j) {
@@ -859,8 +950,17 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
                 }
             }
             ++active;
-            largest = std::max(largest,d);
-            if constexpr (!attacking) sum += d;
+            if (!wide_window) {
+                // Use the piecewise linear estimate from the long proof pass.
+                // A single open child costs its full d. For multiple
+                // children only the largest residual is charged once.
+                const PN cost = linear_cost<S>(d,p);
+                largest = std::max(largest,d-cost);
+                sum += cost;
+            } else {
+                largest = std::max(largest,d);
+                if constexpr (!attacking) sum += d;
+            }
             if (p < best || (p == best && (item.order > priority ||
                 (item.order == priority && d > progress)))) {
                 progress = d;
@@ -877,12 +977,11 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
                 for (int i=0; i<n; ++i) r.depend(items[i].val);
             break;
         }
-        // Most king flights on an open board lead to distinct proof
-        // obligations. Charge them in full in the private search, while
-        // retaining the usual transposition discount at attacking nodes.
-        PN extra = active-1;
-        if (!attacking && wide_window) extra = PN(std::min<std::uint64_t>(Inf-1,sum-largest));
-        PN combined = std::min(Inf-1,largest+extra);
+        // The private short-window pilot charges distinct replies in
+        // full and uses max plus the remaining move count at OR nodes.
+        const auto extra = !wide_window ? sum :
+            (attacking ? std::uint64_t(active-1) : sum-largest);
+        PN combined = PN(std::min<std::uint64_t>(Inf-1,largest+extra));
         PN pn = attacking ? best : combined, dn = attacking ? combined : best;
         if (pn >= thp || dn >= thd) {
             r = Value::estimate(pn,dn,h);
@@ -893,13 +992,15 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
         PN delta = wide_window ? second/10 : second>>2;
         PN min_threshold = std::min(attacking ? thp : thd,second+delta+1);
         PN max_threshold = attacking ? thd : thp;
-        if (max_threshold != Inf) max_threshold -= extra;
+        if (!wide_window)
+            max_threshold = linear_bound<S>(max_threshold,combined,largest,progress,best);
+        else if (max_threshold!=Inf)
+            max_threshold -= PN(extra);
         // Resolve a cheap child in one null-window search. Repeated
         // threshold increases cost more than the last few plies here.
         if (limit<=score(wide_window ? 8 : 5)) min_threshold = max_threshold = Inf;
         auto& item = items[choice];
-        const bool tracing = !ply && budget.observer && joint && joint->at+1==budget.progress.bound_ply;
-        if (tracing) budget.progress.bound_trial = item.move;
+        auto trial = !ply ? budget.trial(b,item.move) : Budget::TrialMove{nullptr};
         b.play(S,item.move);
         item.val = bounded<them>(b,limit-2,ply+1,attacking ? min_threshold : max_threshold,
                                  attacking ? max_threshold : min_threshold,base,{key,h});
@@ -907,7 +1008,6 @@ Value Solver::Impl::bounded(Board& b, int limit, int ply, PN thp, PN thd, int ba
         if (wide_window && limit<=score(12) && item.val.solved())
             wide_window->update(b.king[Defend],S,item.move,
                                 attacking ? item.val.mate() : item.val.nomate());
-        if (tracing) budget.progress.bound_trial = {};
         if constexpr (attacking) {
             if (item.val.mate()) { r = below(bound(item.val)+2,item.move.code); break; }
         } else {
@@ -941,7 +1041,7 @@ done:
 bool Solver::Impl::can(Board& b, Side turn, int limit, int ply, std::uint16_t* witness) {
     // Side proofs later used to tighten a long line may outlive their
     // checks in the main table. Keep evicted wins for those replays.
-    if (long_line && !replaying && !history.restricted() && !archive.mirrored && !frame_offset)
+    if (long_line && !replaying && !history.restricted() && !frame_offset)
         archive.enabled = true;
     if (witness) *witness = 0;
     if (limit < (turn == Attack ? 1 : ending(b))) return false;
@@ -962,6 +1062,56 @@ bool Solver::Impl::can(Board& b, Side turn, int limit, int ply, std::uint16_t* w
 // leaving a longer one on the same board. Recover the short check under
 // the original legal-move bound, independently of any tsume score cache.
 Value Solver::Impl::restore_check(Board b, int remaining, int base) {
+    // A lost attack entry can leave a completely usable proof under
+    // each reply to one of its checks. Reconnect small gaps first.
+    // Consider only ordinary checks on a history-free legal search.
+    if (archive.checks_only && !history.restricted() && !history.watch &&
+        !joint && !frame_offset && remaining>0) {
+        auto lookup = [&](Side s,int left) {
+            auto v = raw_value(b,s);
+            if (v.mate() && v.len<=left) return v;
+            return archive.find(position_key(b.key,s),b.hand[Attack],left,false);
+        };
+        int allowance = 4096;
+        auto reconnect = [&](auto&& self,int ply,int left,int fuel) -> Value {
+            auto fail = Value::estimate(1,1,0);
+            if (left<1 || ply+2>=MaxPly || allowance<=0) return fail;
+            auto& checks = frame(ply).moves();
+            b.generate(Attack,checks);
+            if (Move m = b.mate_one(checks)) return Value::win(b.hand[Attack],1,m.code);
+            if (!fuel) return fail;
+            auto& replies = frame(ply+1).moves();
+            for (Move m : checks) {
+                if (--allowance<0) break;
+                b.play(Attack,m);
+                budget.visit(ply+1);
+                auto ready = lookup(Defend,left-1);
+                bool ok = true;
+                int height = 1;
+                if (ready.mate()) height += ready.len;
+                else {
+                    b.generate(Defend,replies);
+                    for (Move d : replies) {
+                        if (left<3 || --allowance<0) { ok = false; break; }
+                        b.play(Defend,d);
+                        budget.visit(ply+2);
+                        auto v = lookup(Attack,left-2);
+                        if (!v.mate()) v = self(self,ply+2,left-2,fuel-1);
+                        b.undo(Defend,d);
+                        if (!v.mate()) { ok = false; break; }
+                        height = std::max(height,int(v.len)+2);
+                    }
+                }
+                b.undo(Attack,m);
+                if (ok) return Value::win(b.hand[Attack],height,m.code);
+            }
+            return fail;
+        };
+        for (int r=1; r<=2 && allowance>0; ++r) {
+            auto v = reconnect(reconnect,base,remaining,r);
+            if (v.mate()) return v;
+        }
+    }
     struct Restore {
         Impl& engine;
         Rules saved_rules;
@@ -1012,7 +1162,18 @@ bool Solver::Impl::neutral(Board& b, Move drop, int limit, int ply, BlockTake* w
                              b.hand[Attack],history.verified)<=history.end))
                 result = at_limit(position_key(b.key,Defend),b.hand[Attack],
                                   Defend,limit,1,1).mate();
-            else result = can(b,Defend,limit,ply+2);
+            else if (witness && !ply && limit>=score(96) && !history.restricted() &&
+                     !history.watch && !joint && retraced.empty() && !frame_offset) {
+                // A thematic annotation may need to refute a long mate
+                // with the original slider. Try a physical escape on
+                // the virtual board, then recheck the exact bound.
+                // Keep the list of captures at ply+1 intact.
+                Board copy = b;
+                if (!try_nodes(262'144,[&] { result = can(copy,Defend,limit,ply+2); })) {
+                    scout(b,Defend,ply+2,LongEscape,Inf);
+                    result = can(b,Defend,limit,ply+2);
+                }
+            } else result = can(b,Defend,limit,ply+2);
         }
         b.reclaim(drop.before);
         b.undo(Attack,m);
@@ -1029,6 +1190,11 @@ bool Solver::Impl::neutral(Board& b, Move drop, int limit, int ply, BlockTake* w
 // remove a meaningful interposition and leave no playable principal line.
 bool Solver::Impl::blocks_are_futile(Board& b, const MoveList& moves, Move drop,
                                       int low, int high, int ply, BlockTake* witness) {
+    // The ordered list starts with this square only when there is no
+    // flight, board move or closer block. Then B is the terminal score.
+    // A more generous window could force a long, irrelevant search.
+    if (moves.size && moves.moves[0].is_drop() && moves.moves[0].to()==drop.to())
+        return neutral(b,drop,ending(b),ply,witness);
     if (neutral(b,drop,low,ply,witness)) return true;
     // The other replies may lose quickly, even when a distant block
     // starts another lap or an adjacent block buys many more moves.
@@ -1371,6 +1537,7 @@ bool Solver::Impl::refine_replies(Board& b, Move principal, int target, int leve
     window_moves(b,Defend,replies);
     for (Move m : replies) {
         if (m==principal) continue;
+        auto active = budget.trial(b,m);
         Board after = b;
         after.play(Defend,m);
         Key k = position_key(after.key,Attack);
@@ -1442,13 +1609,7 @@ bool Solver::Impl::refine_replies(Board& b, Move principal, int target, int leve
         if (at>=0 && !supplied.empty() && !replaying && !checking_retraces && !history.restricted() &&
             !history.watch && retraced.empty() && target>=score(96) &&
             score(proof.len)>target-2) {
-            Board trial = after;
-            trial.key ^= -++history.attempts*History::multiplier;
-            auto fresh = scout(trial,Attack,0,Strategy::Escape,3'000'000,Inf);
-            if (fresh.mate() && score(fresh.len)<=target-2) {
-                store_limit(k,h,target-2,below(score(fresh.len),fresh.best),65535);
-                continue;
-            }
+            if (fresh_upper(after,target-2,3'000'000)) continue;
         }
         // A reply with room for several more laps can be much cheaper
         // to minimise in reverse than to rule out with one deep window.
@@ -1532,6 +1693,7 @@ bool Solver::Impl::flight_bound(const Board& b, int& guess, int high, Move& repl
         }
     }
     if (!flight) return false;
+    auto active = budget.trial(b,flight);
     Board pos = b;
     pos.play(Defend,flight);
     bool shorter = true;
@@ -1563,6 +1725,127 @@ int Solver::Impl::refine_proof(Board b, Side turn, Value root, int sufficient, i
     return refine_path(b,turn,std::move(proof),std::move(bounds_on_path),sufficient,levels,verified);
 }
 
+// Try a physical proof without inheriting the old move ordering. The
+// unadjusted length (even counting futile blocks) gives an upper bound.
+// Never transfer a failure, an estimate or a lower bound between games.
+bool Solver::Impl::fresh_upper(Board b, int target, int nodes) {
+    assert(!history.restricted() && !history.watch && !joint && retraced.empty());
+    const Key k = position_key(b.key,Attack);
+    b.key ^= -++history.attempts*History::multiplier;
+    auto proof = scout(b,Attack,0,nodes,Inf);
+    if (!proof.mate() || score(proof.len)>target) return false;
+    store_limit(k,b.hand[Attack],target,below(score(proof.len),proof.best),65535);
+    return true;
+}
+
+// If the common window is expensive, a different reply may have
+// its original (long) physical proof. Shorten that proof from its
+// leaves. Keep only proved bounds. The final parent test
+// still considers every reply, including all interpositions.
+bool Solver::Impl::fit_alternatives(Board& b, Move principal, int target, bool pawn_block) {
+    bool fits = false;
+    if (try_nodes(pawn_block ? 300'000 : 262'144,[&] {
+        Board copy = b;
+        fits = can(copy,Defend,target,0);
+    })) return fits;
+    const int limit = target-2;
+    const auto until = budget.stats.nodes + (pawn_block ? 64'000'000 : 1'000'000);
+    MoveList replies;
+    b.generate(Defend,replies);
+    for (Move d : replies) {
+        if (budget.stats.nodes>=until) break;
+        if (d==principal || d.is_drop()!=pawn_block) continue;
+        // A single adjacent pawn block in a repeated chase can give
+        // the attacker an extra pawn for the entire suffix. A proof
+        // two plies longer than the flight may still be optimal. Work
+        // back from its leaves before opening a deep parent window.
+        if (pawn_block && (d.before!=Pawn || distance(d.to(),b.king[Defend])!=1)) continue;
+        auto active = budget.trial(b,d);
+        Board child = b;
+        child.play(Defend,d);
+        const Key key = position_key(child.key,Attack);
+        const Hand hand = child.hand[Attack];
+        if (at_limit(key,hand,Attack,limit,1,1).solved()) continue;
+        auto proof = raw_value(child,Attack);
+        if (!proof.mate() || (pawn_block && proof.len!=length(limit)+2)) continue;
+        const auto left = until-budget.stats.nodes;
+        try_nodes(pawn_block ? left : std::min<std::uint64_t>(500'000,left),[&] {
+            SideLine trial(*this);
+            long_line = false;
+            int upper = refine_proof(child,Attack,proof,pawn_block ? -2 : limit,1);
+            if (upper<=limit) store_limit(key,hand,upper,below(upper),65535);
+        });
+        if (pawn_block) break;
+    }
+    return can(b,Defend,target,0);
+}
+
+// The old longest defence became shorter than another reply. Follow
+// the suggested reply's own proof backwards, allowing one more switch
+// on that path. The hint can be stale, and even a real long resistance
+// might be a futile block. Return only a guess for the parent's window.
+int Solver::Impl::rival_score(const Board& b, Move old, int low, int high, int levels) {
+    MoveList replies;
+    b.generate(Defend,replies);
+    Move m = replies.find(hint(b,Defend));
+    if (!m || m==old) return -1;
+    auto active = budget.trial(b,m);
+    Board child = b;
+    child.play(Defend,m);
+    auto proof = raw_value(child,Attack);
+    if (!proof.mate()) return -1;
+    const int physical = score(proof.len,proof.hand!=child.hand[Attack])+2;
+    if (physical<low || physical>high+score(24)) return -1;
+    // A closer interposition can bypass a whole series of drops. If
+    // its own proof is still long, a broad window at the parent can
+    // end up solving the same chase for each intervening square. Give
+    // this branch more time to establish reusable suffix bounds. Its
+    // score still only chooses the next comparison at the parent.
+    const bool closer = old.is_drop() && m.is_drop() &&
+                        distance(m.to(),b.king[Defend])<distance(old.to(),b.king[Defend]);
+    const bool extend = closer && high>=score(48) && !replaying;
+    int guess = -1;
+    try_nodes(extend ? 50'000'000 : 5'000'000,[&] {
+        SideLine trial(*this);
+        long_line = false;
+        guess = refine_proof(child,Attack,proof,-2,std::min(1,levels-1))+2;
+    });
+    // Several drops may have inherited the same long chase. Proving
+    // them short independently can save a deep comparison on each one.
+    if (!replaying && guess>=score(32) && low<=guess && guess<=high) {
+        try_nodes(524'288,[&] {
+            for (Move d : replies) {
+                if (!d.is_drop() || d==m) continue;
+                Board q = b;
+                q.play(Defend,d);
+                Key k = position_key(q.key,Attack);
+                if (!at_limit(k,q.hand[Attack],Attack,guess-2,1,1).solved())
+                    fresh_upper(q,guess-2,65'536);
+            }
+        });
+    }
+    return guess;
+}
+
+namespace {
+// Grouping lower bounds across a long chase pays off when the same
+// checks and replies recur. On a shorter line with changing material,
+// testing the siblings of each check separately is often cheaper.
+// This selects a proof procedure only. Neither one skips an obligation.
+bool group_checks(std::span<const Move> line) {
+    if (line.size()>=192) return true;
+    std::size_t repeated = 0;
+    for (std::size_t i=2; i+1<line.size(); i+=2) {
+        for (std::size_t j=0; j<i; j+=2) {
+            if (line[i]!=line[j] || line[i+1]!=line[j+1]) continue;
+            if (++repeated*8>=line.size()/2) return true;
+            break;
+        }
+    }
+    return false;
+}
+}  // namespace
+
 int Solver::Impl::refine_path(Board b, Side turn, Result proof, std::vector<int> bounds_on_path,
                               int sufficient, int levels, std::vector<Move>* verified, int ceiling) {
     // A local comparison only distinguishes scores up to ceiling-1.
@@ -1577,19 +1860,26 @@ int Solver::Impl::refine_path(Board b, Side turn, Result proof, std::vector<int>
     // Joint bounds and history always number the first *attack* zero.
     // For a checked root we can still group its entire attacking suffix.
     const int offset = turn==Defend;
+    const bool minimising = verified || (replaying && sufficient< -1 && !long_line);
     const bool group = !clipped && levels>0 && proof.length>=96 &&
-                       rules!=Rules::Legal && !history.restricted();
+                       rules!=Rules::Legal && !history.restricted() &&
+                       (!minimising || long_line || group_checks(std::span(proof.pv).subspan(offset)));
     if (group && !long_line) shorten_guide(b,turn,proof,bounds_on_path);
     struct Reset {
         Impl& e;
         bool active;
+        Guide saved;
+        std::span<const Move> guide;
         ~Reset() {
+            e.refinement = saved;
+            e.budget.guide = guide;
             if (active) {
                 e.long_line = false;
                 e.history.reset();
             }
         }
-    } reset{*this,group};
+    } reset{*this,group,refinement,budget.guide};
+    if ((verified || clipped) && !b.search_ply) budget.guide = proof.pv;
     if (group) history.reset();
     int at = -offset;
     for (Move m : proof.pv) {
@@ -1622,6 +1912,10 @@ int Solver::Impl::refine_path(Board b, Side turn, Result proof, std::vector<int>
     int through = established;
     bool shortcut = false;
     int value = ending(b);
+    if (verified && !joint && !history.restricted() && !history.watch && !wide_window &&
+        !checking_retraces && retraced.empty() && defence_at<0 &&
+        rules!=Rules::Legal)
+        refinement = {proof.length,10'000'000};
     for (int i = int(proof.pv.size())-1; i>=0; --i) {
         Move m = proof.pv[i];
         turn = other(turn);
@@ -1639,7 +1933,8 @@ int Solver::Impl::refine_path(Board b, Side turn, Result proof, std::vector<int>
         int low = turn==Attack ? 1 : ending(b);
         int high = std::min(bounds_on_path[i],ceiling);
         int guess = std::min(value+2,ceiling);
-        const bool separate = !group && levels>0 && proof.length<=64 && !history.restricted() &&
+        const bool splittable = !history.restricted();
+        const bool separate = !group && levels>0 && proof.length<=64 && splittable &&
                               !joint && !history.watch && !replaying && !long_line &&
                               rules!=Rules::Legal && guess>=score(20) && guess<=score(50) && defence_at<0;
         if (turn==Attack) {
@@ -1673,8 +1968,13 @@ int Solver::Impl::refine_path(Board b, Side turn, Result proof, std::vector<int>
                 may_ignore = false;
             if (!may_ignore) low = guess;
             if (guess < high) {
+                const bool pawn_block = group && m.before==King && number(b.hand[Defend],Pawn) &&
+                                        guess>=score(36) && high<=guess+score(2);
                 bool fits;
                 if (separate && guess>=score(31)) fits = split_defence(b,guess,nullptr);
+                else if (verified && levels>0 && refinement.plies && !replaying && !direct_window &&
+                         guess>=score(20) && guess<score(96) && (!group || pawn_block))
+                    fits = fit_alternatives(b,m,guess,pawn_block);
                 else if (!group || levels<=1 || guess<score(96)) fits = can(b,turn,guess,0);
                 else if (!replaying && levels==RefinementLevels && i>=offset)
                     fits = check_defences(b,i-offset,m,guess,&shortcut);
@@ -1688,6 +1988,50 @@ int Solver::Impl::refine_path(Board b, Side turn, Result proof, std::vector<int>
             }
         }
         if (low > high || high >= Infinity) throw Stop{"inconsistent proof bounds"};
+        if (low<high && minimising && !clipped && high>=score(25) &&
+            !wide_window && !joint && !history.restricted() && !history.watch &&
+            !checking_retraces && retraced.empty() && defence_at<0 && rules!=Rules::Legal) {
+            // The first comparison may have proved a much stronger
+            // bound than the single yes/no answer that we requested.
+            auto narrow = [&] {
+                const auto& e = bounds.get(k,b.hand[Attack]);
+                if (!e.matches(k,b.hand[Attack])) return;
+                low = std::max(low,int(e.low));
+                high = std::min(high,int(e.high));
+                if (low>high) throw Stop{"inconsistent proof bounds"};
+            };
+            narrow();
+            if (turn==Defend && low>guess && levels>0 && high-low>=10) {
+                const int rival = rival_score(b,m,low,high,levels);
+                narrow();
+                if (low<=rival && rival<=high && low<high) {
+                    if (rival<high) {
+                        if (can(b,Defend,rival,0)) high = rival;
+                        else low = rival+1;
+                    }
+                    if (rival==high && low<high) {
+                        if (can(b,Defend,rival-1,0)) --high;
+                        else low = high;
+                    }
+                }
+            } else if (turn==Attack && !long_line) {
+                // The new winning check often reuses almost the whole
+                // suffix. Reduce the proved upper bound in small steps
+                // before asking a much harder question at half depth.
+                int step = 1;
+                for (int j=0; j<32 && low<high; ++j) {
+                    const int at = round_limit(std::max(low,high-step),turn);
+                    if (at<low) break;
+                    if (!can(b,turn,at,0)) {
+                        low = at+1;
+                        break;
+                    }
+                    high = at;
+                    narrow();
+                    step = std::min(8,2*step);
+                }
+            }
+        }
         while (low < high) {
             int mid = low + (high-low)/2;
             if (can(b,turn,mid,0)) high = mid;
@@ -1726,7 +2070,7 @@ int Solver::Impl::refine_path(Board b, Side turn, Result proof, std::vector<int>
 // same positions at hundreds of different remaining lengths. Without a
 // close proof, use the ordinary bounded search.
 bool Solver::Impl::root_window(Board& b, Side turn, int limit, int* exact) {
-    if (!exact && limit>=score(13,true) && limit<=score(25) &&
+    if (!wide_window && !exact && limit>=score(13,true) && limit<=score(25) &&
         turn==Attack && rules!=Rules::Legal && !history.restricted() && !history.prior &&
         !history.watch && !joint && !supplied_length && retraced.empty() &&
         b.king[Attack]==None && count(b.occupied)<=18 && nonpawn_count(b.hand[Attack])>=4 &&
@@ -1789,9 +2133,7 @@ bool Solver::Impl::root_window(Board& b, Side turn, int limit, int* exact) {
     if (direct && !short_chase(target) && rules!=Rules::Legal && !history.restricted() &&
         !history.watch) {
         if (!crowded && b.hand[Attack]) {
-            weigh_flights = false;
-            auto mode = turn==Attack ? Strategy::Tactical : Strategy::Escape;
-            auto v = scout(b,turn,0,mode,CheckScout,Inf,0,2);
+            auto v = scout(b,turn,0,CheckScout,Inf);
             if (v.nomate()) return false;
             if (!exact && v.mate() && score(v.len,v.hand!=b.hand[Attack])<=target) return true;
             // Even when the proof is too long, other checks may have
@@ -1824,6 +2166,7 @@ Move Solver::Impl::principal(Board& b, Side turn, int exact, int ply, std::uint1
     if (turn == Defend && rules != Rules::Legal) order_blocks(list,b);
     if (turn == Attack) {
         for (Move m : list) {
+            auto active = budget.trial(b,m);
             b.play(turn,m);
             bool yes = can(b,Defend,exact-2,ply+1);
             b.undo(turn,m);
@@ -1836,6 +2179,7 @@ Move Solver::Impl::principal(Board& b, Side turn, int exact, int ply, std::uint1
             bool moving = rules!=Rules::Legal && b.lone_interposition(m);
             if (!m.is_drop() && !moving) base_low = 3;
             if (ignored & bit(m.to())) continue;
+            auto active = budget.trial(b,m);
             b.play(turn,m);
             bool shorter = can(b,Attack,exact-3,ply+1);
             b.undo(turn,m);
@@ -1858,7 +2202,15 @@ void Solver::Impl::exact_line(Board b, Side turn, int value, Result& result,
                               std::span<const Move> verified) {
     assert(verified.size()<=std::size_t(length(value)));
     std::vector<Move> line;
+    const bool root = budget.observer && !b.search_ply && !replaying;
+    struct Restore {
+        Budget& budget;
+        const std::vector<Move>* old;
+        ~Restore() { budget.candidate = old; }
+    } restore{budget,budget.candidate};
+    if (root) budget.candidate = &line;
     for (int v = value; v > 0; v -= 2) {
+        if (root) budget.mark("principal",int(line.size())+1);
         Move m = line.size()<verified.size() ? verified[line.size()] : principal(b,turn,v,0);
         line.push_back(m);
         b.play(turn,m);
@@ -1886,7 +2238,7 @@ std::vector<Move> Solver::Impl::optimal_moves(Board& pos, Side turn, int value, 
     // fresh lower-bound proof back through the entire composition.
     if (moves.size()==1) return moves;
     const bool on_line = confirmed && !history.restricted();
-    Bits ignored = 0;
+    Bits ignored = 0, tried = 0;
     for (Move m : moves) {
         // A successfully verified line supplies one exact defence.
         // Longer comparisons can have displaced its bounds by now.
@@ -1894,6 +2246,7 @@ std::vector<Move> Solver::Impl::optimal_moves(Board& pos, Side turn, int value, 
             result.push_back(m);
             continue;
         }
+        auto active = budget.trial(pos,m);
         // An effective earlier reply already attains the exact score.
         // A nearer drop also qualifies. A drop on this same square
         // cannot serve as evidence about its own futility.
@@ -1902,9 +2255,26 @@ std::vector<Move> Solver::Impl::optimal_moves(Board& pos, Side turn, int value, 
             (on_line || history.verified || (!retraced.empty() && history.end<0)) &&
             (!result.front().is_drop() ? !pos.lone_interposition(result.front()) :
              distance(pos.king[Defend],result.front().to())<distance(pos.king[Defend],m.to()))) {
-            if (ignored & bit(m.to())) continue;
-            if (neutral(pos,m,value,0,nullptr,true)) {
-                ignored |= bit(m.to());
+            const Bits square = bit(m.to());
+            if (ignored & square) continue;
+            bool free = neutral(pos,m,value,0,nullptr,true);
+            // The free capture can rejoin the line one move pair
+            // later, for example after another, closer interposition.
+            // Check the whole virtual position once per square. On
+            // interruption we must still test the actual defence.
+            if (!free && on_line && !(tried & square) && !joint && !history.watch &&
+                !direct_window && retraced.empty()) {
+                tried |= square;
+                Board trial = pos;
+                struct Restore {
+                    bool& direct;
+                    ~Restore() { direct = false; }
+                } restore{direct_window};
+                direct_window = true;
+                try_nodes(16'384,[&] { free = neutral(trial,m,value,0); });
+            }
+            if (free) {
+                ignored |= square;
                 continue;
             }
         }
@@ -1955,6 +2325,12 @@ std::vector<Move> Solver::Impl::optimal_moves(Board& pos, Side turn, int value, 
 }
 
 bool Solver::Impl::futile(Board& b, Move drop, int upper) {
+    bool whole_square;
+    return futile(b,drop,upper,whole_square);
+}
+
+bool Solver::Impl::futile(Board& b, Move drop, int upper, bool& whole_square) {
+    whole_square = false;
     if (rules == Rules::Legal) return false;
     if (!drop.is_drop())
         return b.lone_interposition(drop) && board_block_futile(b,drop,upper,0);
@@ -1962,7 +2338,10 @@ bool Solver::Impl::futile(Board& b, Move drop, int upper) {
     auto& moves = frame(0).moves();
     window_moves(b,Defend,moves);
     int low = order_blocks(moves,b) ? 3 : ending(b);
-    if (blocks_are_futile(b,moves,drop,low,upper,0)) return true;
+    if (blocks_are_futile(b,moves,drop,low,upper,0)) {
+        whole_square = true;
+        return true;
+    }
     if (upper<score(4,true) || distance(b.king[Defend],drop.to())!=1) return false;
     b.play(Defend,drop);
     bool fits = can(b,Attack,upper-2,1);
@@ -1999,8 +2378,14 @@ void Solver::Impl::explain_blocks(Board b, Side turn, int limit, Analysis& answe
                 Bits others = after.attackers(d.to(),Attack) & ~checker;
                 if (!others) continue;
                 budget.mark("thematic_block",i+1,{},d);
+                // A proved king flight already attains the full score
+                // before any drops are considered. No need to bisect
+                // the resistance again for each possible capture.
+                const bool flight = answer.exact && i<n && !line[i].is_drop() &&
+                                    line[i].from()==b.king[Defend] && !history.restricted() &&
+                                    !history.watch && retraced.empty();
                 auto works = [&](BlockTake& take) {
-                    return d.is_drop() ? blocks_are_futile(b,moves,d,low,high,0,&take)
+                    return d.is_drop() ? blocks_are_futile(b,moves,d,flight ? high : low,high,0,&take)
                                        : board_block_futile(b,d,high,0,&take);
                 };
                 BlockTake own{checker}, other_piece{others};

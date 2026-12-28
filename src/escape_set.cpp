@@ -48,8 +48,8 @@ Value Solver::Impl::escape_probe(Board b, Side turn, int nodes) {
     auto v = raw_value(b,turn);
     const auto stop = budget.stats.nodes+nodes;
     for (PN threshold=32; !v.solved() && budget.stats.nodes<stop; threshold*=2) {
-        auto t = scout(b,turn,0,Strategy::Escape,int(stop-budget.stats.nodes),
-                         threshold,0,3,512);
+        auto t = scout(b,turn,0,int(stop-budget.stats.nodes),
+                         threshold);
         if (t.pn==1 && t.dn==1) break;
         v = t;
         if (threshold>=Inf/2) break;
@@ -130,7 +130,7 @@ struct Solver::Impl::EscapeSet {
         b.key ^= e.history.salt;
         auto v = e.raw_value(b,turn);
         if (v.solved()) return v;
-        return e.scout(b,turn,0,Strategy::Escape,effort,Inf,0,1,32);
+        return e.scout(b,turn,0,effort,Inf);
     }
 
     bool retain(const Board& q, Value result) {
@@ -422,7 +422,6 @@ Move Solver::Impl::pawn_chase_flight(const Board& root, EscapePlan* plan) {
         start(pos,saved.limits,false,rules);
         budget = saved;
         budget.new_pass();
-        weigh_flights = false;
     };
     auto remember = [&](const Board& pos, std::uint16_t code) {
         if (!plan) return;
@@ -433,7 +432,7 @@ Move Solver::Impl::pawn_chase_flight(const Board& root, EscapePlan* plan) {
         if (Move m = moves.find(code)) plan->replies.push_back({pos,m});
     };
     auto trial = [&](const Board& pos, int n) {
-        return scout(pos,Defend,0,Strategy::Escape,n,Inf,0,1,32);
+        return scout(pos,Defend,0,n,Inf);
     };
     auto escape = [&](auto&& self, const Board& pos, int depth, bool pawn_drop) -> Move {
         struct Flight { Move move; int priority; };
@@ -567,10 +566,7 @@ Move Solver::Impl::split_flights(const Board& root, int effort, EscapePlan* plan
     };
     auto trial = [&](const Board& b, Side turn, int allowance) {
         reset(b);
-        if (turn==Defend)
-            return scout(b,turn,0,Strategy::Escape,allowance,Inf,0,3,512);
-        weigh_flights = b.side[Attack] && nonpawn_count(b.hand[Attack])>=2;
-        return scout(b,turn,0,Strategy::Tactical,allowance,Inf,0,1,8);
+        return scout(b,turn,0,allowance,Inf);
     };
     auto hold = [&](const Board& pos, bool pawn, auto&& finish) -> Move {
         struct Flight { Move move; int priority; };
@@ -850,7 +846,7 @@ Move Solver::Impl::pawn_escape(const Board& b, bool test_return, const History::
         } else {
             // An earlier scout may already have solved some flights
             // under the prefix. Only use it to skip poor candidates.
-            if (scout(next,Attack,0,Strategy::Escape,20'000,Inf,0,3,512).mate()) continue;
+            if (scout(next,Attack,0,20'000,Inf).mate()) continue;
         }
         next.key ^= history.salt;
         const Key id = next.key ^ (parent ? parent->key*History::multiplier : 0);
@@ -889,7 +885,7 @@ bool Solver::Impl::refute_after_flight(const Board& b) {
             if (back(x)) continue;
             Board q = next;
             q.play(Attack,x);
-            auto v = scout(q,Defend,0,Strategy::Escape,200'000,Inf,0,3,512);
+            auto v = scout(q,Defend,0,200'000,Inf);
             if (v.nomate()) continue;
             if (v.mate() || pending || !x.is_drop() || x.before!=Pawn) return false;
             pending = x;

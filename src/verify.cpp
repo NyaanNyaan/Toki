@@ -11,6 +11,16 @@ bool promotion_choice(Move a, Move b) {
            a.from() == b.from() && a.to() == b.to() && a.promotes() != b.promotes();
 }
 
+// Classification depends only on the current board. Reusing a proof
+// additionally requires that reflection preserve the forbidden prefix.
+bool fixed_file(std::span<const Move> prefix) {
+    return std::all_of(prefix.begin(),prefix.end(),[](Move m) { return m==m.mirrored(); });
+}
+
+bool separate_sources(Move a, Move b) {
+    return a.from()!=b.from() && a.mirrored().from()!=b.from();
+}
+
 // Compare plies, not material or the length of a raw DFPN proof.
 // This exemption is directional: omitting promotion must cost time.
 bool longer_twin(Move main, int plies, const Notice& other) {
@@ -108,11 +118,13 @@ bool Solver::Impl::same_continuation(Board& a, Board& b, Side turn, int value, i
     auto delayed = [](Move x, Move y) {
         return !x.is_drop() && x.from()==y.from() && x.to()==y.to() && x.after()==y.after();
     };
-    // With fixed sources, intersect the legal moves before spending
-    // a search on their scores. Only one complete path is required.
+    // A displaced slider can change the opponent's legal replies, but
+    // cannot give the opponent a different source for a matching move.
+    // If the moving side occupies the same squares, intersect its moves
+    // before scoring them. The next ply still checks for a second change
+    // of distance, which can require all optimal continuations.
     const bool strict = rule==Continuation::SameMoves;
-    if (strict || (rule==Continuation::CommonPath && a.side[Attack]==b.side[Attack] &&
-                   a.side[Defend]==b.side[Defend])) {
+    if (strict || (rule==Continuation::CommonPath && a.side[turn]==b.side[turn])) {
         auto choices = [&](Board& pos) {
             auto& list = frame(0).moves();
             window_moves(pos,turn,list);
@@ -341,7 +353,7 @@ struct Solver::Impl::Alignment {
         b.key ^= change;
         auto guide = moves;
         guide.insert(guide.end(),line.begin()+moves.size(),line.end());
-        e.seed_line(b,Defend,std::span(guide).subspan(1),Hint::Supplied);
+        e.seed_line(b,Defend,std::span(guide).subspan(1));
         if (!e.search_root(b,Defend).mate()) return;
         for (std::size_t i=1; i<moves.size(); i+=2) {
             const auto& pos = positions[i];
@@ -547,7 +559,7 @@ std::vector<Move> Solver::Impl::rejoin_moves(Board& b, Side turn, int value) {
             !try_nodes(262'144,[&] { tied = can(copy,Defend,limit,0); })) {
             auto proof = raw_value(b,Defend);
             if (!proof.solved() && escapes(b,0,100'000)) proof = Value::lose(0);
-            if (!proof.solved()) proof = scout(b,Defend,0,Strategy::Escape,LongEscape,Inf);
+            if (!proof.solved()) proof = scout(b,Defend,0,LongEscape,Inf);
             if (!proof.nomate() && ((proof.mate() && score(proof.len)<=limit) ||
                                      !beyond_line(b,limit)))
                 tied = can(b,Defend,limit,0);
@@ -864,7 +876,7 @@ bool Solver::Impl::rejoins(Board pos, std::span<const Move> line, int at, int va
 
 // A refutation allowing the attacker to revisit the fixed prefix is also
 // valid with the repetition restriction. Reuse these refutations across
-// different prefixes and hands. A win here is never evidence for a dual.
+// different prefixes and hands. A win still needs a full prefix check.
 bool Solver::Impl::escapes(Board b, int plies, int cap) {
     const int prefix = history.end;
     struct Restore {
@@ -872,7 +884,6 @@ bool Solver::Impl::escapes(Board b, int plies, int cap) {
         int prefix;
         ~Restore() {
             e.history.set(prefix);
-            e.set_strategy(Strategy::Solve);
         }
     } restore{*this,prefix};
     b.key ^= history.salt;
@@ -881,21 +892,20 @@ bool Solver::Impl::escapes(Board b, int plies, int cap) {
     if (!proof.solved()) {
         Hand h = b.hand[Attack];
         bool wide = plies>0 && count(b.occupied)<24 && number(h,Rook)+number(h,Bishop)>=2;
+        const bool short_line = !cap && !wide && plies<32;
         int effort = wide ? WideEscape : escape_effort(plies,h);
         if (cap) effort = std::min(cap,effort);
+        // A hand-dominance search can otherwise be abandoned just as
+        // it is about to finish, losing its work in the restricted table.
+        if (short_line) effort = std::max(effort,24'000'000);
         if (!cap && wide && plies>=18 && prefix==0) {
             // A switch to the restricted table loses hand dominance.
             // With only the initial position banned, let a difficult
-            // first check finish the unrestricted test. Expose one
-            // interposition at a time and weight costly sibling checks.
-            // A win must still pass the prefix-restricted search.
-            set_strategy(Strategy::Escape,effort);
-            reply_width = 1;
-            escape_cap = 4096;
+            // first check finish the unrestricted test. Any winning
+            // line still needs the full prefix-restricted search.
             proof = search_root(b,Defend);
         } else {
-            Strategy mode = wide && plies<18 ? Strategy::ShortEscape : Strategy::Escape;
-            proof = scout(b,Defend,0,mode,effort,Inf);
+            proof = scout(b,Defend,0,effort,Inf);
         }
     }
     if (!proof.solved() && !cap && plies>=16) {
@@ -1051,34 +1061,174 @@ bool Solver::Impl::quick_win(Board b, int limit, int effort, Move placement,
 }
 
 // Searching for a clean line can reject many tied continuations. Only
-// the last rejection will be reported, so defer minimisation until the
-// verdict is known. Keep its precise history restriction and upper bound.
+// the last rejection will be reported. Keep its precise history and
+// upper bound so one witness can be recovered after the verdict.
 struct Solver::Impl::Alternative {
     Board after;
     int prefix = -1, upper = -1, exact = Infinity;
     bool direct = false;
+    std::vector<Move> witness;
 
-    void explain(Impl& engine, Verification& report) {
+    // An escape search may instead have found an unrestricted mate.
+    // It proves the dual only if its entire strategy avoids the prefix,
+    // including other defences and transpositions with different hands.
+    // Keep one example, without copying bounds into the restricted table.
+    static Value confirm(Impl& e, Board b, Move check, std::vector<Move>& line) {
+        auto& path = e.history;
+        const auto unknown = Value::estimate(1,1,0);
+        if (path.end<0 || path.end>=MaxPly || path.prior || path.watch || e.joint ||
+            !e.retraced.empty() || e.checking_retraces || e.replaying ||
+            e.archive.enabled) return unknown;
+        struct Restore {
+            History& path;
+            int at;
+            ~Restore() { path.set(at); }
+        } restore{path,path.end};
+        b.key ^= path.salt;
+        path.set(-1);
+        auto win = e.raw_value(b,Defend);
+        if (!win.mate() || win.len<10 || win.len>=MaxPly-1) return unknown;
+        auto prior = std::make_unique<History>(path);
+        prior->set(restore.at);
+        CheckedProof checked;
+        Result sample;
+        if (!e.try_nodes(131'072,[&] {
+            e.confirm_prefix(b,Defend,win,prior.get(),checked);
+            if (checked.graph)
+                e.recover(b,Defend,win,sample,ProofLine::Longest,nullptr,nullptr,&checked);
+        }) || sample.pv.empty()) return unknown;
+        line = std::move(sample.pv);
+        line.insert(line.begin(),check);
+        return win;
+    }
+
+    // Follow one branch of the proof without minimising it.
+    // Only use proved checks. Any legal defence is sufficient, so prefer
+    // a board move with a known continuation over a string of drops.
+    std::vector<Move> example(Impl& e, const Verification& report, bool repair) const {
+        const auto& event = report.findings.back();
+        std::vector<Move> line{event.move};
+        std::vector<StateKey> visited;
+        Board b = after;
+        Side turn = Defend;
+        int left = length(upper);
+        for (;;) {
+            e.budget.visit(int(line.size()),&b);
+            const Key key = position_key(b.key,turn);
+            const Hand hand = b.hand[Attack];
+            if (e.history.banned(key,hand)) return {};
+            for (auto seen : visited)
+                if (seen.key==key && seen.hand==hand) return {};
+            visited.push_back({key,hand});
+            int join = e.history.find(key^e.history.salt,hand,int(report.line.size()));
+            if (join>=0) {
+                if (join<event.ply) return {};
+                line.insert(line.end(),report.line.begin()+join,report.line.end());
+                return line;
+            }
+            MoveList moves;
+            b.generate(turn,moves);
+            if (turn==Defend && !moves.size) return line;
+            if (turn==Defend && repair && !left && e.can(b,Defend,ending(b),0)) return line;
+            if (left<=0 || line.size()>=MaxPly-1) return {};
+            auto v = e.raw_value(b,turn);
+            if (!v.mate() || v.len>left)
+                v = e.archive.find(key,hand,left,e.history.restricted());
+            Move m{};
+            if (v.mate() && v.len<=left) {
+                m = moves.find(v.best);
+                left = v.len;
+            }
+            if (turn==Defend) {
+                int best = -1;
+                for (Move reply : moves) {
+                    if (reply.is_drop() && best>=0 && !m.is_drop()) break;
+                    b.play(turn,reply);
+                    auto child = e.raw_value(b,Attack);
+                    b.undo(turn,reply);
+                    if (child.mate() && child.len<left && child.len>best) {
+                        best = child.len;
+                        m = reply;
+                    }
+                }
+                if (!m && repair) m = moves.moves[0];
+            } else if (!m) {
+                // A displaced check needs an upper bound only. Do not
+                // search for a shorter line while restoring the example.
+                m = b.mate_one(moves);
+                // A winning check may exist only in the bounded table.
+                // Its parent's move hint can come from a different window,
+                // so test the *child* bound before trusting the move.
+                if (!m) for (Move check : moves) {
+                    Key child = position_key(b.key_after(Attack,check),Defend);
+                    Hand h = b.hand_after(Attack,check);
+                    if (!e.history.banned(child,h) &&
+                        e.at_limit(child,h,Defend,score(left-1),1,1).mate()) {
+                        m = check;
+                        break;
+                    }
+                }
+                if (!m && repair) for (Move check : moves) {
+                    Board next = b;
+                    next.play(Attack,check);
+                    if (e.can(next,Defend,score(left-1),0)) {
+                        m = check;
+                        break;
+                    }
+                }
+            }
+            if (!m) return {};
+            b.play(turn,m);
+            turn = other(turn);
+            --left;
+            line.push_back(m);
+        }
+    }
+
+    void explain(Impl& engine, Verification& report, bool brief = false) {
         if (upper < 0) return;
         auto& event = report.findings.back();
         assert(event.kind == Finding::Alternative);
         if (event.length==int(event.continuation.size())) return;
         engine.history.set(prefix);
+        struct Restore {
+            bool& flag;
+            bool previous;
+            ~Restore() { flag = previous; }
+        } restore{engine.direct_window,engine.direct_window};
         engine.direct_window = direct;
-        try {
-            int value = exact == Infinity ? engine.alternative_score(after,upper) : exact;
+        if (!brief) {
+            // A two-ply extension in a historical variation can change
+            // the verdict. Only this case needs an optimal witness.
+            Board b = after;
+            int value = exact == Infinity ? engine.alternative_score(b,upper) : exact;
+            Result result;
+            engine.exact_line(b,Defend,value,result);
             event.length = 1+length(value);
             event.surplus = value%2!=0;
-            Result result;
-            engine.exact_line(after,Defend,value,result);
             event.continuation.resize(1);
             event.continuation.insert(event.continuation.end(),result.pv.begin(),result.pv.end());
-        } catch (Stop stop) {
-            // Existence is already established, even if the details time out.
-            report.reason = std::string("alternative line: ")+stop.reason;
-            engine.path.clear();
+            return;
         }
-        engine.direct_window = false;
+        // Neither a local cutoff nor the recursion guard in this
+        // display-only work can invalidate a proved dual. Propagate
+        // external stops and failures in the actual verification.
+        auto sample = std::move(witness);
+        if (sample.empty()) {
+            try {
+                engine.try_nodes(65'536,[&] {
+                    sample = example(engine,report,false);
+                    if (sample.empty()) sample = example(engine,report,true);
+                });
+            } catch (Stop stop) {
+                if (std::string_view(stop.reason)!="depth") throw;
+                engine.path.clear();
+            }
+        }
+        if (!sample.empty()) {
+            event.example = true;
+            event.continuation = std::move(sample);
+        }
     }
 };
 
@@ -1088,13 +1238,26 @@ struct Solver::Impl::Alternative {
 int Solver::Impl::alternative_score(Board& b, int upper) {
     int remaining = history.remaining();
     int low = score(remaining-1);
-    if (remaining<32 || count(b.occupied)<32 || upper<low)
-        return optimal(b,Defend,upper);
     if (upper>=Infinity) throw Stop{"depth"};
-    if (low==upper || (upper-low<=16 && beyond_line(b,upper-1))) return upper;
-    if (!beyond_line(b,low) && can(b,Defend,low,0)) return low;
-    // The next possible finish is two plies longer, with surplus.
-    low = score(remaining+1,true);
+    if (remaining && remaining<32 && count(b.occupied)<24 && upper-low>=16) {
+        // On an open board the first proof can be much longer than
+        // necessary. Start at the proven lower bound and reuse short
+        // refutations. After twelve windows switch to binary search.
+        const int end = low+12*4;
+        for (int target=low; target<upper && target<end; target+=4) {
+            if (can(b,Defend,target,0)) {
+                upper = target;
+                break;
+            }
+            low = target+3; // two more plies with surplus
+        }
+    } else {
+        if (remaining<32 || count(b.occupied)<32 || upper<low)
+            return optimal(b,Defend,upper);
+        if (low==upper || (upper-low<=16 && beyond_line(b,upper-1))) return upper;
+        if (!beyond_line(b,low) && can(b,Defend,low,0)) return low;
+        low = score(remaining+1,true);
+    }
     while (low<upper) {
         int mid = low+(upper-low)/2;
         if (can(b,Defend,mid,0)) upper = mid;
@@ -1105,18 +1268,46 @@ int Solver::Impl::alternative_score(Board& b, int upper) {
 
 bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int at,
                                 const VerifyOptions& opt, Verification& report, Alternative* pending,
-                                TiedMoves* common) {
+                                TiedMoves* common, Move resume_after) {
     const int remaining = int(line.size()) - at;
     const bool last = remaining == 1;
     const Move chosen = line[at];
     MoveList moves;
     position.generate(Attack,moves);
     if (moves.size == 1) return true;
-    const bool drop_line = opt.all_attacks && !opt.ignore_retraces && rules!=Rules::Legal &&
+    // At the first rejected check we must resume in the original order.
+    const bool drop_line = opt.all_attacks && !resume_after && !opt.ignore_retraces && rules!=Rules::Legal &&
                            !history.prior && remaining>=32 &&
                            line[at+1].is_drop() && line[at+2].from()==chosen.to() &&
                            line[at+2].to()==line[at+1].to();
     if (drop_line) near_first(moves,chosen,position.king[Defend]);
+    const bool symmetric = position.symmetric();
+    const int king = position.king[Defend];
+    // Certify a promotion or placement choice before considering its
+    // reflection. Do not infer equivalence through a chain of notices.
+    auto first_notice = report.findings.size();
+    if (resume_after)
+        while (first_notice && report.findings[first_notice-1].ply==at+1) --first_notice;
+    // With a quota, try variations of the proven check before costly
+    // unrelated refutations. Keep the order up to the first rejection
+    // intact so resuming never omits a check or counts one twice.
+    if (symmetric || (opt.all_attacks && opt.dual_limit && !resume_after))
+        std::stable_partition(moves.begin(),moves.end(),[&](Move m) {
+            return promotion_choice(chosen,m) || placement_choice(chosen,m,king);
+        });
+    auto paired_check = [&](Move m) {
+        if (!symmetric) return false;
+        Move paired = m.mirrored();
+        if (paired==m) return false;
+        if (paired==chosen) return true;
+        return std::any_of(report.findings.begin()+first_notice,report.findings.end(),
+            [&](const Notice& n) {
+                return n.ply==at+1 && n.move==paired &&
+                       (n.kind==Finding::PromotionChoice || n.kind==Finding::PlacementChoice);
+            });
+    };
+    const bool reflect = symmetric && !history.prior && retraced.empty() &&
+                         fixed_file(line.first(at));
     const bool forced = std::any_of(forced_checks.begin(),forced_checks.end(),
         [&](const ForcedCheck& p) {
             return chosen==p.main && same_position(position,p.parent);
@@ -1128,6 +1319,11 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
         // otherwise share the unrestricted table.
         if (history.find(position_key(position.key_after(Attack,m),Defend),
                          position.hand_after(Attack,m),at)>=0) return true;
+        const bool twin = paired_check(m);
+        if (twin && reflect) {
+            report.findings.push_back({Finding::SymmetricChoice,at+1,m,remaining,{m},false});
+            return true;
+        }
         const bool promote = promotion_choice(chosen,m);
         const bool place = placement_choice(chosen,m,position.king[Defend]);
         // find_line has established the exact score of every predecessor.
@@ -1159,7 +1355,7 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
             trial.key ^= history.salt;
             const bool same_piece = !m.is_drop() && m.from()==chosen.from();
             int effort = at<20 ? 6'000'000 : same_piece ? 350'000 : 2'048;
-            auto v = scout(trial,Defend,0,Strategy::Escape,effort,Inf,0,1,512);
+            auto v = scout(trial,Defend,0,effort,Inf);
             bool escaped = v.nomate();
             if (!v.solved() && (raw(m.capture)==Rook || raw(m.capture)==Bishop) &&
                 nonpawn_count(b.hand[Attack])>=2) {
@@ -1218,7 +1414,7 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
                 start.key ^= history.salt;
                 aligned = trial.prove(start,m,place);
             }
-            if (aligned && (place || !opt.thematic)) {
+            if (aligned && !twin && (place || !opt.thematic)) {
                 // In standard mode the exchange itself is a dual.
                 // The proved prefix plus the original tail supplies
                 // its exact continuation without another minimisation.
@@ -1248,9 +1444,9 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
         // The same comparison is useful at the original length, even
         // in a shared window with no longer detour to classify. A
         // successful test still needs the continuation comparison below.
-        const bool fits = prefix_tie || repaired || aligned || interchangeable.has_value() ||
-                          (!prepared && place && (history.verified || (shared && opt.all_attacks)) &&
-                           remaining>=32 && rules!=Rules::Legal && quick_win(b,score(remaining-1),150'000,m));
+        bool fits = prefix_tie || repaired || aligned || interchangeable.has_value() ||
+                    (!prepared && place && (history.verified || (shared && opt.all_attacks)) &&
+                     remaining>=32 && rules!=Rules::Legal && quick_win(b,score(remaining-1),150'000,m));
         // The only escape may lead back into the prefix. On crowded
         // boards look for it even near the end of the line, before
         // starting an unrestricted search. A restricted win does not
@@ -1262,8 +1458,8 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
             fixed.key ^= history.salt;
             Value test = raw_value(fixed,Defend);
             if (!test.solved())
-                test = crowded ? scout(fixed,Defend,0,Strategy::Escape,8'000'000,Inf,0,3)
-                               : scout(fixed,Defend,0,Strategy::Solve,300'000,Inf);
+                test = crowded ? scout(fixed,Defend,0,8'000'000,Inf)
+                               : scout(fixed,Defend,0,300'000,Inf);
             history.set(-1);
             if (test.nomate()) return true;
         }
@@ -1273,10 +1469,54 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
         if (!fits && !prepared && chase && farther)
             prepared = quick_win(b,score(remaining+1),1'000'000,m);
         Value proof = Value::estimate(1,1,0);
+        std::vector<Move> example;
         if (!fits && !prepared && chase && (promote || place)) {
             proof = raw_value(b,Defend);
-            if (!proof.solved()) proof = scout(b,Defend,0,Strategy::Escape,LongEscape,Inf);
+            if (!proof.solved()) proof = scout(b,Defend,0,LongEscape,Inf);
             if (proof.nomate()) return true;
+        }
+        // On an open board a failed shorter-mate test often already
+        // suggests the only escape. Give easy ties priority. If the
+        // tie test stalls, try that legal reply without a ply limit
+        // before spending more on the score. Only an actual disproof
+        // refutes the check, even if the suggested move is a block.
+        bool compare = promote || place;
+        // A previous lower-bound search may have proved this very check,
+        // including a few extra interpositions. Shorten that proof from
+        // its leaves before opening another window at the point of the
+        // fork. A tie still needs the normal continuation comparison.
+        if (compare && !fits && !prepared && shared && remaining>=25 && remaining<96 &&
+            !history.restricted() && !history.watch && !joint && retraced.empty() &&
+            !checking_retraces) {
+            auto known = raw_value(b,Defend);
+            if (known.mate() && known.len>=remaining && known.len<=remaining+16) {
+                const int tie = score(remaining-1);
+                try_nodes(2*CheckScout,[&] {
+                    fits = refine_proof(b,Defend,known,tie)<=tie;
+                });
+            }
+        }
+        if (!at && shared && !fits && !prepared && compare && remaining>=17 &&
+            !history.restricted() && !history.watch && !joint && retraced.empty() &&
+            !checking_retraces && count(b.occupied)<14 && nonpawn_count(b.hand[Attack])>=4) {
+            const auto key = position_key(b.key,Defend);
+            const auto h = b.hand[Attack];
+            const int tie = score(remaining-1);
+            auto reply = at_limit(key,h,Defend,tie-1,1,1).best;
+            compare = !try_nodes(200'000,[&] {
+                Board copy = b;
+                fits = can(copy,Defend,tie,0);
+            });
+            if (compare) {
+                if (!reply) reply = at_limit(key,h,Defend,tie,1,1).best;
+                MoveList replies;
+                b.generate(Defend,replies);
+                if (Move d = replies.find(reply)) {
+                    Board child = b;
+                    child.play(Defend,d);
+                    if (scout(child,Attack,0,LongEscape,Inf).nomate()) return true;
+                }
+            }
         }
         int upper;
         if (last) {
@@ -1284,7 +1524,7 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
             // leaving material is a dual. Longer lines need no search.
             upper = ending(b);
             if (!can(b,Defend,upper,0)) return true;
-        } else if (fits || ((promote || place) && can(b,Defend,score(remaining-1),0)) ||
+        } else if (fits || (compare && can(b,Defend,score(remaining-1),0)) ||
                    (try_tie && quick_win(b,score(remaining-1),4096))) {
             // Classify interchangeable checks before spending
             // time proving every possible chain of interpositions.
@@ -1310,9 +1550,8 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
                     if (remaining>=26 && remaining<=144 && !promote && !place &&
                         line[at+1].before==King && line[at+1].to()==m.to() &&
                         replayable(b,Defend,line.subspan(at+1))) {
-                        set_strategy(Strategy::Solve);
                         try_nodes(12'000'000,[&] {
-                            seed_line(b,Defend,line.subspan(at+1),Hint::Supplied);
+                            seed_line(b,Defend,line.subspan(at+1));
                             proof = search_root(b,Defend);
                         });
                     }
@@ -1326,13 +1565,36 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
                 if (chase && !proof.solved()) {
                     proof = raw_value(b,Defend);
                     if (!proof.solved() && escapes(b,0,200'000)) return true;
-                    if (!proof.solved()) proof = scout(b,Defend,0,Strategy::Escape,LongEscape,Inf);
+                    if (!proof.solved()) proof = scout(b,Defend,0,LongEscape,Inf);
                 }
                 if (!proof.solved() && escapes(b,remaining-1)) return true;
-                if (!proof.solved()) proof = search_root(b,Defend);
+                if (!proof.solved() && !opt.thematic && !twin && remaining>=5)
+                    proof = Alternative::confirm(*this,b,m,example);
+                if (!proof.solved()) {
+                    // A single predicted checking sequence can exhaust
+                    // the stack. Retry from the same position and prefix
+                    // with competing replies and no pattern prediction.
+                    // A depth cutoff is never evidence of an escape.
+                    Board trial = b; // an interrupted search skips undo()
+                    try {
+                        proof = search_root(trial,Defend);
+                    } catch (Stop stop) {
+                        if (std::string_view(stop.reason)!="depth") throw;
+                        path.clear();
+                        proof = scout(b,Defend,0,WideEscape,Inf);
+                        if (!proof.solved()) throw;
+                    }
+                }
                 if (proof.nomate()) return true;
                 upper = score(proof.len);
             }
+        }
+        // A non-symmetric history may refute one wing, or change its
+        // length. Only classify the twin once it really mates.
+        if (twin) {
+            event.kind = Finding::SymmetricChoice;
+            report.findings.push_back(std::move(event));
+            return true;
         }
         // The first test of a promotion/placement used the intended
         // length. If that window failed, no longer branch can be tied.
@@ -1345,7 +1607,7 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
                 other.play(Attack,chosen);
                 // In the unrestricted game the precheck already excluded
                 // a shorter or surplus solution through either move.
-                interchangeable = (opt.all_attacks && history.end<0)
+                interchangeable = (optimal_line && history.end<0)
                     ? same_choices(b,other,score(remaining-1),chosen,witness)
                     : equivalent(b,other,score(remaining-1),chosen,witness);
             }
@@ -1395,7 +1657,7 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
                 Board other = position;
                 other.key ^= history.salt;
                 other.play(Attack,chosen);
-                thematic_choice(b,other,chosen,exact,opt.all_attacks && history.end<0,event);
+                thematic_choice(b,other,chosen,exact,optimal_line && history.end<0,event);
             }
             if (event.kind==Finding::Alternative && exact>=score(remaining-1)) {
                 budget.mark("rejoin",at+1,chosen,m);
@@ -1405,23 +1667,36 @@ bool Solver::Impl::alternatives(Board& position, std::span<const Move> line, int
         bool ok = event.kind != Finding::Alternative;
         if (!ok && pending && !last) {
             bool narrow = place && remaining<=31 && upper==score(remaining+1);
-            *pending = {b,history.end,upper,exact,narrow};
+            *pending = {b,history.end,upper,exact,narrow,std::move(example)};
         }
         report.findings.push_back(std::move(event));
         if (!ok) {
             if (!opt.all_attacks) return false;
             if (pending && !last) {
                 budget.mark("counterexample",at+1,chosen,m);
-                pending->explain(*this,report);
-                if (!report.reason.empty()) return false;
+                pending->explain(*this,report,opt.brief);
             }
         }
         return true;
     };
+    // An escape also refutes its mirror when the forbidden prefix is
+    // symmetric. A mating check still needs its own classification.
+    MoveList refuted;
     for (Move m : moves) {
         if (m==chosen) continue;
+        if (resume_after) {
+            if (m==resume_after) resume_after = {};
+            continue;
+        }
+        if (reflect && refuted.find(m.mirrored().code)) continue;
+        const auto before = report.findings.size();
         if (!examine(m)) return false;
+        if (reflect && report.findings.size()==before) refuted.add(m);
+        if (opt.all_attacks && report.findings.size()>before &&
+            report.findings.back().kind==Finding::Alternative &&
+            ++report.duals==opt.dual_limit) return false;
     }
+    if (resume_after) throw Stop{"missing first alternative"};
     history.set(-1);
     return true;
 }
@@ -1490,7 +1765,7 @@ bool Solver::Impl::check_siblings(const Board& b, std::span<const Move> line) {
 
 bool Solver::Impl::verify_line(Board b, std::span<const Move> source, const VerifyOptions& opt,
                                Verification& report, Alternative* pending, int trial_before,
-                               bool fixed_first) {
+                               bool fixed_first, int checked_prefix) {
     const Board initial = b;
     TiedMoves common;
     if (pending) pending->upper = -1;
@@ -1593,7 +1868,7 @@ bool Solver::Impl::verify_line(Board b, std::span<const Move> source, const Veri
     // winning alternative matters, unless explicitly bounded by the caller.
     // The alternative check itself is prescribed. Its parent belongs
     // to the forbidden prefix and must never receive a suffix score.
-    for (int i = size-1; i >= int(fixed_first); --i) {
+    for (int i = size-1; i >= std::max(int(fixed_first),checked_prefix); --i) {
         Move m = report.line[i];
         turn = other(turn);
         b.undo(turn,m);
@@ -1612,7 +1887,9 @@ bool Solver::Impl::verify_line(Board b, std::span<const Move> source, const Veri
             m.promotes() && (long_line || !opt.optimal_only))
             try_promotion(b,std::span(report.line).subspan(i));
         if (turn == Defend) {
-            if (!verified || !opt.all_attacks) {
+            // A proved line and the tied variations chosen by find_line
+            // already include every effective defence at its exact score.
+            if (!verified) {
                 if (!retraced.empty()) retraced_squares(b);
                 std::span<const Loop> known;
                 if (opt.ignore_retraces && i+1<trial_before) known = report.retrace_loops;
@@ -1709,11 +1986,38 @@ bool Solver::Impl::resists(Board& b, Move defence, int limit) {
     if (limit>=96 && !defence.is_drop()) {
         auto v = at_limit(b.key,b.hand[Attack],Attack,limit,1,1);
         if (v.solved()) return v.nomate();
+        // A long physical proof left in the table can hide a short
+        // win after a different flight. One win strictly below the
+        // tied score suffices, even with pieces left in hand.
+        if (!direct_window) {
+            struct Restore {
+                bool& direct;
+                ~Restore() { direct = false; }
+            } restore{direct_window};
+            direct_window = true;
+            Board trial = b;
+            bool short_win = false;
+            if (try_nodes(8192,[&] { short_win = can(trial,Attack,score(17),0); }) &&
+                short_win) return false;
+        }
         auto proof = raw_value(b,Attack);
-        if (!proof.solved()) proof = scout(b,Attack,0,Strategy::Escape,8000000,Inf);
+        if (!proof.solved()) proof = scout(b,Attack,0,8000000,Inf);
         if (proof.nomate()) return true;
         if (proof.mate()) {
             if (score(proof.len,proof.hand!=b.hand[Attack])<=limit) return false;
+            // Repeated interpositions can make a legal proof look much
+            // longer than a tied reply. Try to reuse the proof when it
+            // is long enough for refine_path to group the comparisons.
+            // A failed trial leaves the actual window to can() below.
+            if (proof.len>=96 && proof.len<=2*length(limit) && rules!=Rules::Legal &&
+                !history.restricted() && !history.watch && !joint && !checking_retraces &&
+                retraced.empty() && defence_at<0 && !wide_window && !direct_window && !replaying) {
+                SideLine trial(*this);
+                bool survives;
+                if (try_nodes(8'000'000,[&] {
+                    survives = refine_proof(b,Attack,proof,limit,RefinementLevels)>limit;
+                })) return survives;
+            }
             if (score(proof.len)<=limit+24)
                 return refine_proof(b,Attack,proof)>limit;
         }
@@ -1726,33 +2030,83 @@ bool Solver::Impl::resists(Board& b, Move defence, int limit) {
 // moves lazily. A dual on ply i rules out every suffix with that prefix,
 // except when the thematic rejoining test depends on the future line.
 bool Solver::Impl::find_line(Board pos, std::vector<Move> line, const VerifyOptions& opt,
-                             Verification& report, Alternative* pending, int fixed) {
+                             Verification& report, Alternative* pending, int fixed, int checked_prefix) {
+    assert(0<=checked_prefix && checked_prefix<=fixed);
     struct Branch {
         bool generated = false;
         std::vector<Move> moves;
+        Bits tried = 0, ignored = 0;
     };
     const int n = int(line.size());
     std::vector<Branch> branches(n);
+    // A dual near the root may already make later choices immaterial.
+    // On an exact line a tied check cannot require revisiting a prefix
+    // whose exact value is strictly larger. Use cached proofs first,
+    // then try a different capture on the same square very briefly.
+    // A failed probe leaves the ordinary enumeration unchanged.
+    int allowance = 65'536;
+    const auto first_trial = budget.stats.nodes;
+    int endings = 4;
+    auto earlier_dual = [&](const Board& b, int i) {
+        MoveList checks;
+        window_moves(b,Attack,checks);
+        const int target = score(n-i-1);
+        for (Move m : checks) {
+            if (!separate_sources(m,line[i])) continue;
+            auto key = position_key(b.key_after(Attack,m),Defend);
+            auto known = at_limit(key,b.hand_after(Attack,m),Defend,target,1,1);
+            if (known.mate()) return true;
+            if (known.nomate() || !allowance || m.to()!=line[i].to()) continue;
+            Board next = b;
+            next.play(Attack,m);
+            bool tied = false;
+            auto start = budget.stats.nodes;
+            try_nodes(std::min(allowance,8'000),[&] { tied = can(next,Defend,target,0); });
+            allowance -= int(std::min<std::uint64_t>(allowance,budget.stats.nodes-start));
+            if (tied) return true;
+        }
+        return false;
+    };
     for (;;) {
         history.reset(next_line++);
         report.line.clear();
         report.findings.clear();
         report.checked = 0;
         report.reason.clear();
-        if (verify_line(pos,line,opt,report,pending)) return true;
+        if (verify_line(pos,line,opt,report,pending,0,false,checked_prefix)) return true;
         if (report.findings.empty() || report.findings.back().kind!=Finding::Alternative)
             return false;
         int at = opt.thematic ? n-1 : report.findings.back().ply-1;
-        // At a nonfinal attack both allowed choice classes require a
-        // common source (including the kind of a drop). With two winning
-        // sources, changing the chosen attack cannot repair this prefix.
-        if (!opt.thematic && at+1<n && report.findings.back().move.from()!=line[at].from()) {
+        // A choice can connect the same source or its reflection.
+        // Other pairs of winning sources cannot be repaired here.
+        if (!opt.thematic && at+1<n && separate_sources(report.findings.back().move,line[at])) {
             if (!at) return false;
             --at;
         }
         history.set(-1);
+        const bool verified = history.verified==n && !history.restricted() &&
+                              !history.watch && !joint && !checking_retraces;
+        // If even the last three plies have a dual, try a few cheap
+        // tied endings before jumping back to an earlier dual. The last
+        // failed line will also be used to list all the other solutions.
+        // The shortcut only changes the order of that work.
+        const bool try_ending = report.findings.back().ply+2>=n && endings>0 &&
+                                budget.stats.nodes-first_trial<65'536;
+        if (try_ending) --endings;
         Board b = pos;
-        for (int j=0; j<at; ++j) b.play(Side(j&1),line[j]);
+        for (int j=0; j<at; ++j) {
+            if (verified && !opt.thematic && !try_ending && j>=fixed && !(j&1) && j+2<at &&
+                earlier_dual(b,j)) {
+                // A different *earlier* defence could still avoid
+                // both winning checks. Keep the original witness for
+                // reporting if none of these earlier choices works.
+                if (j==fixed) return false;
+                at = j-1;
+                b.undo(Defend,line[at]);
+                break;
+            }
+            b.play(Side(j&1),line[j]);
+        }
         bool changed = false;
         for (; at>=fixed; --at) {
             budget.visit(0,&b);
@@ -1762,24 +2116,56 @@ bool Solver::Impl::find_line(Board pos, std::vector<Move> line, const VerifyOpti
             if (!branch.generated) {
                 MoveList list;
                 window_moves(b,side,list);
-                for (Move m : list) if (m!=line[at]) branch.moves.push_back(m);
+                // Mirrored subtrees give identical answers to "is there
+                // a clean line?" Keep the full list for reporting ties.
+                const bool reflect = !history.prior && retraced.empty() &&
+                                     b.symmetric() && fixed_file(std::span(line).first(at));
+                if (reflect) list.fold_mirrors();
+                for (Move m : list)
+                    if (m!=line[at] && (!reflect || m!=line[at].mirrored())) branch.moves.push_back(m);
                 std::reverse(branch.moves.begin(),branch.moves.end());
                 branch.generated = true;
             }
             while (!branch.moves.empty()) {
                 Move m = branch.moves.back();
                 branch.moves.pop_back();
+                const bool drop = side==Defend && m.is_drop();
+                if (drop && (branch.ignored & bit(m.to()))) continue;
                 budget.mark("tie",at+1,line[at],m);
+                // The confirmed reply already attains value. If it
+                // precedes this square in the order used by prior_within,
+                // one virtual take proves *all* drops here futile.
+                // Neither a block on the same square nor a farther
+                // block may be used to justify this shortcut.
+                if (drop && verified && rules!=Rules::Legal && !(branch.tried & bit(m.to())) &&
+                    (line[at].is_drop() ?
+                        distance(line[at].to(),b.king[Defend])<distance(m.to(),b.king[Defend]) :
+                        !b.lone_interposition(line[at]))) {
+                    if (at_limit(b.key_after(Defend,m),b.hand_after(Defend,m),Attack,value-3,1,1).mate())
+                        continue;
+                    branch.tried |= bit(m.to());
+                    Board trial = b;
+                    bool omit = false;
+                    if (try_nodes(150'000,[&] { omit = neutral(trial,m,value,0); }) && omit) {
+                        branch.ignored |= bit(m.to());
+                        continue;
+                    }
+                }
                 b.play(side,m);
                 bool tied = side==Attack ? can(b,Defend,value-2,0)
                                          : resists(b,m,value-3);
                 b.undo(side,m);
-                if (!tied || (side==Defend && futile(b,m,value))) continue;
+                if (!tied) continue;
+                bool whole_square = false;
+                if (side==Defend && futile(b,m,value,whole_square)) {
+                    if (whole_square) branch.ignored |= bit(m.to());
+                    continue;
+                }
                 // We now have two optimal checks from distinct sources.
                 // At least one will be a dual for *any* choice of attack
                 // here. Neither its replies nor another tied check can
                 // repair this prefix. Keep the previous witness intact.
-                if (side==Attack && !opt.thematic && at+1<n && m.from()!=line[at].from()) {
+                if (side==Attack && !opt.thematic && at+1<n && separate_sources(m,line[at])) {
                     branch.moves.clear();
                     break;
                 }
@@ -1804,11 +2190,26 @@ bool Solver::Impl::find_line(Board pos, std::vector<Move> line, const VerifyOpti
 // enabled, also test which of them make a dual unavoidable (希望限定).
 void Solver::Impl::assess(const Board& pos, Side first, const Options& options, Analysis& answer) {
     if (!answer.exact) throw Stop{"unproved principal variation"};
+    answer.partial_duals = false;
+    answer.ties_checked = false;
     auto& report = answer.check;
     auto& main = answer.line.pv;
     const int total = int(main.size());
     auto each_tie = [&](Board b, Side turn, int begin, auto visit) {
         history.reset();
+        // Listing the ties can start long after minimisation. Restore
+        // exact suffix scores for variations rejoining this very line.
+        // A changed prefix or historical exception needs its own search.
+        if (total-begin>=32 && !options.historical && !history.restricted() &&
+            !joint && retraced.empty()) {
+            Board q = b;
+            Side side = turn;
+            for (int i=begin; i<total; ++i) {
+                store_exact(q,side,score(total-i,answer.line.surplus),main[i].code);
+                q.play(side,main[i]);
+                side = other(side);
+            }
+        }
         for (int i=begin; i<total; ++i,turn=other(turn)) {
             Move chosen = main[i];
             if (turn==Defend) {
@@ -1816,6 +2217,7 @@ void Solver::Impl::assess(const Board& pos, Side first, const Options& options, 
                 const int value = score(total-i,answer.line.surplus);
                 for (Move m : optimal_moves(b,Defend,value,chosen)) {
                     if (m==chosen) continue;
+                    budget.mark("tie",i+1,chosen,m);
                     visit(b,i,m);
                     history.reset();
                 }
@@ -1831,10 +2233,12 @@ void Solver::Impl::assess(const Board& pos, Side first, const Options& options, 
         each_tie(pos,first,0,[&](const Board&,int i,Move m) {
             answer.accepted.push_back({Finding::DefenseChoice,i+1,m,total-i,{}});
         });
+        answer.ties_checked = true;
         return;
     }
     if (main.empty()) {
         report.verdict = Verdict::Complete;
+        answer.ties_checked = true;
         return;
     }
     VerifyOptions opt;
@@ -1843,6 +2247,7 @@ void Solver::Impl::assess(const Board& pos, Side first, const Options& options, 
     const int offset = first==Defend;
     std::vector<Move> starts;
     if (first==Defend) {
+        budget.mark("tie",1,main.front());
         Board root = pos;
         starts = optimal_moves(root,Defend,score(total),main.front());
         auto selected = std::find(starts.begin(),starts.end(),main.front());
@@ -1865,9 +2270,22 @@ void Solver::Impl::assess(const Board& pos, Side first, const Options& options, 
         history.prior = std::move(prefix);
     } else starts.push_back({});
 
-    auto examine = [&](Board b, std::vector<Move> line, int fixed, Verification& trial) {
-        Alternative pending;
-        bool ok = find_line(b,std::move(line),opt,trial,&pending,fixed);
+    Alternative pending;
+    int checked_prefix = 0;
+    struct Offset {
+        Budget& budget;
+        Offset(Budget& b, int offset) : budget(b) { b.line_offset = offset; }
+        ~Offset() {
+            budget.line_offset = 0;
+            budget.candidate = nullptr;
+            budget.initial_reply = {};
+        }
+    };
+    auto examine = [&](Board b, std::vector<Move> line, int fixed, Verification& trial, Move reply) {
+        Offset local(budget,offset);
+        budget.candidate = &trial.line;
+        budget.initial_reply = reply;
+        bool ok = find_line(b,std::move(line),opt,trial,&pending,fixed,std::min(fixed,checked_prefix));
         if (!ok && (trial.findings.empty() || trial.findings.back().kind!=Finding::Alternative))
             throw Stop{"inconsistent continuation"};
         return ok;
@@ -1887,12 +2305,15 @@ void Solver::Impl::assess(const Board& pos, Side first, const Options& options, 
     for (Move reply : starts) {
         history.reset();
         Board b = pos;
-        if (reply) b.play(Defend,reply);
+        if (reply) {
+            budget.mark("tie",1,main.front(),reply);
+            b.play(Defend,reply);
+        }
         Result line;
         if (!reply || reply==main.front()) line.pv.assign(main.begin()+offset,main.end());
         else exact_line(b,Attack,score(total-1),line);
         Verification trial;
-        bool ok = examine(b,std::move(line.pv),0,trial);
+        bool ok = examine(b,std::move(line.pv),0,trial,reply);
         if (!ok && reply) rejected.emplace_back(reply,trial.findings.back());
         if (!clean) {
             selected = b;
@@ -1903,26 +2324,58 @@ void Solver::Impl::assess(const Board& pos, Side first, const Options& options, 
         }
     }
 
-    if (!clean) {
-        // Enumerate the actual flaws and tolerated choices on the displayed
-        // line. The preceding pass also searched for a clean tied line.
-        history.reset(next_line++);
-        Verification all;
-        Alternative detail;
-        opt.find_line = false;
-        opt.all_attacks = true;
-        verify_line(selected,report.line,opt,all,&detail);
-        if (!all.reason.empty()) throw Stop{"counterexample interrupted"};
-        if (std::none_of(all.findings.begin(),all.findings.end(),
-                         [](const Notice& n) { return n.kind==Finding::Alternative; }))
-            throw Stop{"missing alternative"};
-        report = std::move(all);
-    }
-    if (offset) {
-        for (auto& f : report.findings) {
+    auto from_root = [&](Verification& v) {
+        if (!offset) return;
+        for (auto& f : v.findings) {
             ++f.ply;
             if (f.rejoin_to>0) ++f.rejoin_to;
         }
+    };
+    // Only now have all tied lines failed, including other first
+    // replies to a checked root. A dual in one line alone could still
+    // be 希望限定. Keep this witness if enumeration is interrupted.
+    if (!clean && !options.historical) {
+        report.verdict = Verdict::Incomplete;
+        answer.partial_duals = true;
+    }
+    if (!clean) {
+        // The last failed line is the one we display. The proof of its
+        // suffix and the checks preceding its first dual are still valid.
+        // Keep the same history epoch, including the GUI prefix.
+        report.duals = 1;
+        const int at = report.findings.back().ply-1;
+        Move first_dual = report.findings.back().move;
+        opt.find_line = false;
+        opt.all_attacks = true;
+        opt.dual_limit = options.dual_limit;
+        // Historical extensions require the exact score before a dual
+        // can be counted. A successful discount restarts this whole pass.
+        opt.brief = !options.historical;
+        try {
+            Offset local(budget,offset);
+            budget.mark("counterexample",at+1,report.line[at],first_dual);
+            pending.explain(*this,report,opt.brief);
+            history.set(-1);
+            if (opt.dual_limit!=1) {
+                Board b = selected;
+                for (int j=0; j<at; ++j) b.play(Side(j&1),report.line[j]);
+                TiedMoves common;
+                for (int i=at; i>=0; i-=2) {
+                    if (!alternatives(b,report.line,i,opt,report,&pending,&common,first_dual)) break;
+                    if (!i) break;
+                    first_dual = {};
+                    b.undo(Defend,report.line[i-1]);
+                    b.undo(Attack,report.line[i-2]);
+                }
+            }
+        } catch (...) {
+            from_root(report);
+            throw;
+        }
+        answer.partial_duals = report.duals==opt.dual_limit;
+    }
+    from_root(report);
+    if (offset) {
         // The selected first defence may have changed during verification.
         // It is now in the fixed prefix, so use the original root choices.
         for (Move m : starts) {
@@ -1932,7 +2385,18 @@ void Solver::Impl::assess(const Board& pos, Side first, const Options& options, 
             choice(1,m,clean && it!=rejected.end() ? &it->second : nullptr);
         }
     }
-    each_tie(selected,Attack,offset,[&](const Board& b,int i,Move m) {
+    // A tied defence changes the suffix, but an earlier check refuted
+    // with the very same prefix is still refuted. Stop reusing work
+    // at the first accepted alternative: its classification (e.g. a
+    // reordering) can depend on the new suffix. verify_line still
+    // rebuilds the entire history, including the chosen tied defence.
+    if (clean) {
+        checked_prefix = total-offset;
+        for (const auto& f : report.findings)
+            if (f.kind!=Finding::DefenseChoice)
+                checked_prefix = std::min(checked_prefix,f.ply-1-offset);
+    }
+    auto record_tie = [&](const Board& b,int i,Move m) {
         Verification trial;
         if (clean) {
             Board child = b;
@@ -1942,13 +2406,21 @@ void Solver::Impl::assess(const Board& pos, Side first, const Options& options, 
             std::vector<Move> line(main.begin()+offset,main.begin()+i);
             line.push_back(m);
             line.insert(line.end(),tail.pv.begin(),tail.pv.end());
-            if (!examine(selected,std::move(line),i+1-offset,trial)) {
+            if (!examine(selected,std::move(line),i+1-offset,trial,offset ? main.front() : Move{})) {
                 choice(i+1,m,&trial.findings.back());
                 return;
             }
         }
         choice(i+1,m,nullptr);
-    });
+    };
+    auto list_ties = [&] { each_tie(selected,Attack,offset,record_tie); };
+    // The verdict never depends on this pass. Retain inexpensive
+    // already proved ties without delaying a requested early exit.
+    if (answer.partial_duals) answer.ties_checked = try_nodes(65'536,list_ties);
+    else {
+        list_ties();
+        answer.ties_checked = true;
+    }
     report.verdict = clean ? Verdict::Complete : Verdict::Incomplete;
 }
 }  // namespace tsume

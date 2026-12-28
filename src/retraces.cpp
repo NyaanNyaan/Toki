@@ -399,7 +399,7 @@ bool Solver::Impl::explain_laps(const Board& b, std::span<const Move> line, Noti
         target.reclaim(event.move.before);
         auto plan = project_laps(target,start,event.move,take,event.ply,line,budget);
         if (plan.empty()) continue;
-        try_nodes(4'000'000,[&] { seed_line(after,Attack,plan,Hint::Supplied); });
+        try_nodes(4'000'000,[&] { seed_line(after,Attack,plan); });
         if (!search_root(after,Attack).mate()) return false;
         int value = check_laps(after,plan,false);
         if (value<0) return false;
@@ -464,7 +464,7 @@ std::vector<Verification::RetraceLoop> Solver::Impl::trace_loops(
         } else {
             archive.enabled = true;
             if (!plan.empty()) try_nodes(4'000'000,[&] {
-                seed_line(pos,Defend,std::span(plan).subspan(1),Hint::Supplied);
+                seed_line(pos,Defend,std::span(plan).subspan(1));
             });
             auto proof = initial_proof(pos,Defend);
             archive.enabled = false;

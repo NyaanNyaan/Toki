@@ -24,9 +24,7 @@ struct Limits {
 };
 struct Stats {
     std::uint64_t nodes = 0, bounded = 0, return_tests = 0, return_cuts = 0;
-    std::uint64_t cycle_nodes = 0;
-    int depth = 0, cycle_hint = 0;
-    bool early_retry = false, retry_mirrored = false, wide_retry = false;
+    int depth = 0;
     double ms = 0;
 };
 
@@ -40,13 +38,13 @@ enum class Finding {
     Illegal, Repetition, NotTerminal, NoMate, Surplus, FutileDrop,
     LongerDefense, Escape, BetterAttack, Alternative, LastMove, PromotionChoice, PlacementChoice,
     Detour, Reordering, DefenseChoice, FutileBoardBlock, ThematicPlacement,
-    MoveChoice, LongerNonpromotion, Restoration, TwoLonger, OtherCapture
+    MoveChoice, LongerNonpromotion, Restoration, TwoLonger, OtherCapture, SymmetricChoice
 };
 
 struct Progress {
     // Sampled search depth is independent of the move being verified.
     int depth = 0, max_depth = 0, root_depth = 0;
-    std::uint32_t root_min = 0; // min(pn,dn) at the last df-pn root descent
+    std::uint32_t root_min = 0; // min(pn,dn) at the root or after its forced moves
     const char* phase = "search";
     int ply = 0;
     Move main{}, branch{};
@@ -63,6 +61,8 @@ struct VerifyOptions {
     bool find_line = false;
     bool ignore_retraces = false;
     bool all_attacks = false;
+    int dual_limit = 0;
+    bool brief = false;
     std::uint64_t joint_after = 8'000'000;
 };
 struct Notice {
@@ -90,6 +90,7 @@ struct Notice {
     bool common_finish = false;
     int dual_ply = 0;
     Move dual{};
+    bool example = false; // the continuation is a witness, not an exact score
 };
 struct Verification {
     Verdict verdict = Verdict::Unknown;
@@ -97,6 +98,7 @@ struct Verification {
     std::vector<Notice> findings;
     std::string reason;
     int checked = 0; // fully examined suffix plies (including duals in all_attacks)
+    int duals = 0; // on the selected line only, never across tied lines
     bool surplus = false;
     struct RetraceLoop {
         int ply; // counts from the supplied start, including the variation
@@ -120,6 +122,7 @@ struct Options {
     bool optimal = true;
     int limit = 17;
     bool complete = false, thematic = false, historical = false;
+    int dual_limit = 0;
 };
 struct Analysis {
     Status status = Status::Unknown;
@@ -127,13 +130,14 @@ struct Analysis {
     Move escape{};
     bool exact = false;
     bool ties_checked = false;
+    bool partial_duals = false; // unavoidable dual established, list not exhaustive
     bool limited = false;
     int first_unproved = 0;
     std::string stopped;
     Stats stats;
     Verification check;
     std::vector<Notice> accepted;
-    struct Finish { Move move; bool surplus; };
+    struct Finish { Move move; bool surplus; bool symmetric; };
     std::optional<std::vector<Finish>> finishes;
     struct Change { int ply, rejoin, before, after; };
     std::vector<Change> changes;
@@ -143,9 +147,12 @@ using Reporter = std::function<void(Phase, const Stats&, const Progress&, std::s
 
 class Solver {
 public:
+    struct Checks;
+    using Previous = std::shared_ptr<const Checks>;
     explicit Solver(int hash_mib);
     ~Solver();
-    Analysis run(const Board&, Side, std::span<const Board>, const Options&, Limits, const Reporter&);
+    Analysis run(const Board&, Side, std::span<const Board>, const Options&, Limits, const Reporter&,
+                 Previous* = nullptr);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
