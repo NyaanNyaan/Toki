@@ -595,10 +595,23 @@ struct Interval {
 };
 static_assert(sizeof(Interval) == 32);
 struct Bounds {
-    struct Free { void operator()(Interval* p) const { std::free(p); } };
-    std::unique_ptr<Interval[],Free> storage;
     Interval* data = nullptr;
     std::size_t mask = 0, capacity = 0, used = 0;
+    Bounds() = default;
+    Bounds(Bounds&& b) noexcept { swap(b); }
+    Bounds& operator=(Bounds&& b) noexcept { swap(b); return *this; }
+    ~Bounds() { release(); }
+    void swap(Bounds& b) noexcept {
+        std::swap(data,b.data);
+        std::swap(mask,b.mask);
+        std::swap(capacity,b.capacity);
+        std::swap(used,b.used);
+    }
+    void release() {
+        if (data) blocks().give(data,capacity*sizeof(Interval),(mask+1)*sizeof(Interval),false);
+        data = nullptr;
+        mask = capacity = used = 0;
+    }
     void reset(std::size_t bytes, bool small = false) {
         const std::size_t initial = small ? 4096 : 65536;
         if (bytes && data && capacity==std::bit_floor(bytes/sizeof(Interval)) && mask<65536) {
@@ -607,20 +620,14 @@ struct Bounds {
             mask = std::min(capacity,initial)-1;
             return;
         }
-        storage.reset();
-        data = nullptr;
-        mask = capacity = used = 0;
+        release();
         if (!bytes) return;
-        capacity = std::bit_floor(bytes/sizeof(Interval));
-        assert(capacity>=2);
+        const auto n = std::bit_floor(bytes/sizeof(Interval));
+        assert(n>=2);
+        // Each pair is in one cache line. Unused pages are not touched.
+        data = static_cast<Interval*>(blocks().take(n*sizeof(Interval),false));
+        capacity = n;
         mask = std::min(capacity,initial)-1;
-        // Keep each pair in one cache line without touching unused pages.
-        storage.reset(static_cast<Interval*>(std::calloc(capacity+2,sizeof(Interval))));
-        if (!storage) throw std::bad_alloc();
-        void* base = storage.get();
-        auto space = (capacity+2)*sizeof(Interval);
-        data = static_cast<Interval*>(std::align(64,capacity*sizeof(Interval),base,space));
-        assert(data);
     }
     static Key index(Key key, Hand hand) {
         return key ^ (0xd1b54a32d192ed03ULL * hand);

@@ -3,6 +3,8 @@
 #include "solver.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <new>
 #ifdef __linux__
 #include <sys/mman.h>
 #endif
@@ -219,6 +221,72 @@ static_assert(sizeof(Bucket)==64);
 constexpr Key SideKey = 0x355ebaea97d26d3dULL;
 constexpr Key position_key(Key key, Side s) { return s == Attack ? key : key ^ SideKey; }
 
+// Zeroed blocks for the tables. Most positions touch little of their tables,
+// so a block given back is kept, and only the part in use is cleared when it
+// is taken again. Nothing of its contents survives. Every search has a thread
+// of its own, so the blocks belong to the process.
+struct Blocks {
+    static constexpr std::size_t Keep = 8u<<20; // clearing more costs as much as new pages
+    struct Block { void* at = nullptr; std::size_t bytes = 0, dirty = 0; bool huge = false; };
+    static constexpr std::size_t Limit = 256u<<20; // reserved, though mostly never touched
+    static constexpr int Slots = 6;
+    Block kept[Slots]; // the oldest first
+    int size = 0;
+    std::size_t total = 0;
+    std::mutex mutex;
+    Block remove(int i) {
+        Block b = kept[i];
+        std::copy(kept+i+1,kept+size,kept+i);
+        kept[--size] = {};
+        total -= b.bytes;
+        return b;
+    }
+    void clear() { while (size) drop(remove(0)); }
+    static void* fresh(std::size_t bytes, bool huge) {
+#ifdef __linux__
+        void* mem = mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
+        if (mem == MAP_FAILED) throw std::bad_alloc();
+        if (huge) madvise(mem,bytes,MADV_HUGEPAGE);
+        return mem;
+#else
+        (void)huge;
+        void* mem = std::calloc(bytes+64,1);
+        if (!mem) throw std::bad_alloc();
+        void* at = reinterpret_cast<void*>((reinterpret_cast<std::uintptr_t>(mem)+64)&~std::uintptr_t(63));
+        static_cast<void**>(at)[-1] = mem;
+        return at;
+#endif
+    }
+    static void drop(const Block& b) {
+#ifdef __linux__
+        munmap(b.at,b.bytes);
+#else
+        std::free(static_cast<void**>(b.at)[-1]);
+#endif
+    }
+    void* take(std::size_t bytes, bool huge) {
+        std::lock_guard lock(mutex);
+        for (int i=size-1; i>=0; --i) if (kept[i].bytes==bytes && kept[i].huge==huge) {
+            const Block b = remove(i);
+            std::memset(b.at,0,b.dirty);
+            return b.at;
+        }
+        try { return fresh(bytes,huge); }
+        catch (const std::bad_alloc&) { clear(); }
+        return fresh(bytes,huge);
+    }
+    void give(void* at, std::size_t bytes, std::size_t dirty, bool huge) {
+        const Block b{at,bytes,dirty,huge};
+        std::lock_guard lock(mutex);
+        if (dirty>Keep || bytes>Limit) return drop(b);
+        while (size==Slots || total+bytes>Limit) drop(remove(0));
+        kept[size++] = b;
+        total += bytes;
+    }
+    ~Blocks() { clear(); }
+};
+inline Blocks& blocks() { static Blocks b; return b; }
+
 // Start with a small working set. On a split a bucket's entries either
 // stay put or migrate into its previously unused twin. No second hash table
 // is allocated, even for a search which fills the whole memory budget.
@@ -242,11 +310,7 @@ struct Table {
     Table(const Table&) = delete;
     Table& operator=(const Table&) = delete;
     void release() {
-#ifdef __linux__
-        if (buckets) munmap(buckets,capacity*sizeof(Bucket));
-#else
-        std::free(buckets);
-#endif
+        if (buckets) blocks().give(buckets,capacity*sizeof(Bucket),(mask+1)*sizeof(Bucket),true);
         buckets = nullptr;
     }
     void reset(bool split = false, bool small = false) {
@@ -270,18 +334,7 @@ struct Table {
         initial_mask = small ? mask : std::min(capacity,Initial)-1;
         used = 0;
     }
-    void allocate() {
-#ifdef __linux__
-        auto bytes = capacity*sizeof(Bucket);
-        void* mem = mmap(nullptr,bytes,PROT_READ|PROT_WRITE,MAP_ANONYMOUS|MAP_PRIVATE,-1,0);
-        if (mem == MAP_FAILED) throw std::bad_alloc();
-        madvise(mem,bytes,MADV_HUGEPAGE);
-        buckets = static_cast<Bucket*>(mem);
-#else
-        buckets = static_cast<Bucket*>(std::calloc(capacity,sizeof(Bucket)));
-        if (!buckets) throw std::bad_alloc();
-#endif
-    }
+    void allocate() { buckets = static_cast<Bucket*>(blocks().take(capacity*sizeof(Bucket),true)); }
     // Start in 512 KiB so a tiny query does not fault in, or have to
     // clear, a whole 8 MiB window. Spread the entries before the first
     // possible eviction. Only the low 13 bits are absent from a tag,
