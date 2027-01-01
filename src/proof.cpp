@@ -42,16 +42,12 @@ struct Solver::Impl::Proof {
     static_assert(MaxMoves <= UINT16_MAX && MaxPly*4 <= INT16_MAX);
     static_assert(sizeof(Node)==32);
     struct Capacity { std::size_t nodes, edges, ways; };
-    static Capacity capacity(std::size_t hash_bytes) {
-        if (hash_bytes>(512u<<20)) return {1u<<20,1u<<22,1u<<21};
-        return {1u<<22,1u<<23,1u<<23};
-    }
+    static constexpr Capacity limit{1u<<22,1u<<23,1u<<23};
     static bool rate_length(int plies) { return plies>=24 && plies<192; }
     bool rate_paths = false;
     bool sparse = false;
     Impl* compare = nullptr;
     Impl& engine;
-    const Capacity limit;
     int top[65536]{};
     std::vector<Node> nodes;
     std::vector<Way> ways;
@@ -59,7 +55,7 @@ struct Solver::Impl::Proof {
     Archive* keep_checks = nullptr;
     const History* prefix = nullptr;
     const Checks* replay = nullptr;
-    explicit Proof(Impl& e) : engine(e), limit(capacity(e.table.maximum*sizeof(Bucket))) {}
+    explicit Proof(Impl& e) : engine(e) {}
 
     // Prefer a route which can use up the entire attacking hand.
     // Surplus material inherited from a weaker proof cannot disappear
